@@ -58,7 +58,10 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Install Pillow for icon & DMG artwork
-        run: python3 -m pip install --upgrade pillow
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --upgrade pillow
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
 
       - name: Run unit tests
         if: matrix.run_tests
