@@ -3881,19 +3881,6 @@ impl VeloPadApp {
             })
             .auto_shrink([false, false]);
 
-        if let Some(target_ln) = pending_scroll_line {
-            let target_y = ((target_ln.saturating_sub(1) as f32) * row_h - avail_size.y * 0.30).max(0.0);
-            scroll_area = scroll_area.vertical_scroll_offset(target_y);
-            let doc = if is_secondary {
-                &mut self.secondary_docs[doc_idx]
-            } else {
-                &mut self.primary_docs[doc_idx]
-            };
-            doc.pending_scroll_line = None;
-        } else if sync_scroll {
-            scroll_area = scroll_area.vertical_scroll_offset(self.shared_scroll_y);
-        }
-
         let mut toggle_bookmark_line: Option<usize> = None;
         let mut toggle_fold_line: Option<usize> = None;
         let mut edited_text_for_clone: Option<String> = None;
@@ -3976,6 +3963,26 @@ impl VeloPadApp {
             .filter(|(s, e, _)| *e > *s && folded_starts.contains(s))
             .map(|&(s, e, _)| (s, e))
             .collect();
+
+        let latest_pending_scroll = {
+            let doc = if is_secondary {
+                &mut self.secondary_docs[doc_idx]
+            } else {
+                &mut self.primary_docs[doc_idx]
+            };
+            doc.pending_scroll_line.take().or(pending_scroll_line)
+        };
+        if let Some(target_ln) = latest_pending_scroll {
+            let target_vr = visual_row_starts
+                .get(target_ln.saturating_sub(1))
+                .copied()
+                .unwrap_or_else(|| target_ln.saturating_sub(1));
+            let max_scroll_y = ((total_visual_rows as f32) * row_h + 16.0 - avail_size.y).max(0.0);
+            let target_y = ((target_vr as f32) * row_h - avail_size.y * 0.30).clamp(0.0, max_scroll_y);
+            scroll_area = scroll_area.vertical_scroll_offset(target_y);
+        } else if sync_scroll {
+            scroll_area = scroll_area.vertical_scroll_offset(self.shared_scroll_y);
+        }
 
         let mut gutter_slot: Option<(Rect, egui::Response)> = None;
         let mut editor_top_y: Option<f32> = None;

@@ -639,6 +639,9 @@ impl Document {
         let (line_1, col_1, _) = self.cursor_line_col();
         let last_line = self.line_count().max(1);
         let target_1 = ((line_1 as i32 + delta).clamp(1, last_line as i32)) as usize;
+        if target_1 == line_1 {
+            return;
+        }
         let (ls, le) = self.line_range_bytes(target_1 - 1);
         let line_str = &self.text[ls..le];
         let max_col0 = line_str.chars().count();
@@ -2008,6 +2011,21 @@ mod tests {
         doc.move_cursor_vertical(-10);
         let (line, _, _) = doc.cursor_line_col();
         assert_eq!(line, 1);
+
+        // Already at top: PageUp should be a no-op (no scroll/cursor sync flicker).
+        doc.pending_scroll_line = None;
+        doc.pending_cursor_sync = false;
+        doc.move_cursor_vertical(-10);
+        assert_eq!(doc.pending_scroll_line, None);
+        assert!(!doc.pending_cursor_sync);
+
+        // Move to very last line, then PageDown again: should be a no-op.
+        doc.move_cursor_vertical(100);
+        doc.pending_scroll_line = None;
+        doc.pending_cursor_sync = false;
+        doc.move_cursor_vertical(10);
+        assert_eq!(doc.pending_scroll_line, None);
+        assert!(!doc.pending_cursor_sync);
     }
 
     #[test]
