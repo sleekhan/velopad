@@ -1,0 +1,14 @@
+# Build outputs & release artifacts
+/target/
+/dist/
+
+# macOS Finder / editor junk
+.DS_Store
+*.swp
+*.swo
+*~
+
+# IDE / local env
+.idea/
+.vscode/
+.env
