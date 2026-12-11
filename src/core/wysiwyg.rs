@@ -1385,6 +1385,320 @@ pub fn extract_document_media(text: &str) -> Vec<DocumentMedia> {
     media
 }
 
+// ---- Cross-Block Multi-Line Selection Engine (Confluence-style) ----
+
+/// A continuous selection spanning one or more `WysiwygBlock`s.
+/// Each endpoint is `(block_idx, source_char_idx)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultiBlockSelection {
+    pub anchor: (usize, usize),
+    pub head: (usize, usize),
+}
+
+impl MultiBlockSelection {
+    pub fn ordered(self) -> ((usize, usize), (usize, usize)) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    pub fn is_single_block(self) -> bool {
+        self.anchor.0 == self.head.0
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.anchor == self.head
+    }
+
+    pub fn block_range(self) -> (usize, usize) {
+        let ((sb, _), (eb, _)) = self.ordered();
+        (sb, eb)
+    }
+
+    /// Return the selected source char range `(start_c, end_c)` inside `block_idx`,
+    /// or `None` if `block_idx` is not part of the selection.
+    pub fn char_range_in_block(
+        self,
+        block_idx: usize,
+        block_char_len: usize,
+    ) -> Option<(usize, usize)> {
+        let ((sb, sc), (eb, ec)) = self.ordered();
+        if block_idx < sb || block_idx > eb {
+            return None;
+        }
+        if sb == eb {
+            let lo = sc.min(block_char_len);
+            let hi = ec.min(block_char_len);
+            return Some((lo, hi));
+        }
+        if block_idx == sb {
+            Some((sc.min(block_char_len), block_char_len))
+        } else if block_idx == eb {
+            Some((0, ec.min(block_char_len)))
+        } else {
+            Some((0, block_char_len))
+        }
+    }
+}
+
+fn slice_chars(s: &str, start_c: usize, end_c: usize) -> String {
+    let total = s.chars().count();
+    let lo = start_c.min(total);
+    let hi = end_c.min(total).max(lo);
+    let b0 = char_to_byte_idx(s, lo);
+    let b1 = char_to_byte_idx(s, hi);
+    s[b0..b1].to_string()
+}
+
+/// Extract selected content across one or more blocks as clean Markdown / text for Copy/Cut.
+pub fn extract_multi_selection_markdown(
+    blocks: &[WysiwygBlock],
+    sel: MultiBlockSelection,
+) -> String {
+    if blocks.is_empty() || sel.is_empty() {
+        return String::new();
+    }
+    let ((sb, sc), (eb, ec)) = sel.ordered();
+    let sb = sb.min(blocks.len() - 1);
+    let eb = eb.min(blocks.len() - 1);
+
+    if sb == eb {
+        if let Some(t) = blocks[sb].text_ref() {
+            return slice_chars(t, sc, ec);
+        }
+        return serialize_markdown_blocks(&blocks[sb..=sb]);
+    }
+
+    let mut selected_blocks: Vec<WysiwygBlock> = Vec::new();
+    for (idx, block) in blocks.iter().enumerate().take(eb + 1).skip(sb) {
+        if idx == sb {
+            if let Some(t) = block.text_ref() {
+                let len = t.chars().count();
+                let mut cloned = block.clone();
+                if let Some(mt) = cloned.text_mut() {
+                    *mt = slice_chars(t, sc, len);
+                }
+                selected_blocks.push(cloned);
+            } else {
+                selected_blocks.push(block.clone());
+            }
+        } else if idx == eb {
+            if let Some(t) = block.text_ref() {
+                if ec > 0 {
+                    let mut cloned = block.clone();
+                    if let Some(mt) = cloned.text_mut() {
+                        *mt = slice_chars(t, 0, ec);
+                    }
+                    selected_blocks.push(cloned);
+                }
+            } else if ec > 0 {
+                selected_blocks.push(block.clone());
+            }
+        } else {
+            selected_blocks.push(block.clone());
+        }
+    }
+
+    serialize_markdown_blocks(&selected_blocks)
+}
+
+/// Delete the selected range across one or more blocks, merging boundary text blocks
+/// cleanly (Confluence-style). Returns `(caret_block_idx, caret_char_idx)`.
+pub fn delete_multi_selection(
+    blocks: &mut Vec<WysiwygBlock>,
+    sel: MultiBlockSelection,
+) -> (usize, usize) {
+    if blocks.is_empty() {
+        blocks.push(WysiwygBlock::empty_paragraph());
+        return (0, 0);
+    }
+    let ((sb, sc), (eb, ec)) = sel.ordered();
+    let sb = sb.min(blocks.len() - 1);
+    let eb = eb.min(blocks.len() - 1);
+
+    if sb == eb {
+        if let Some(t) = blocks[sb].text_mut() {
+            let total = t.chars().count();
+            let lo = sc.min(total);
+            let hi = ec.min(total).max(lo);
+            let b0 = char_to_byte_idx(t, lo);
+            let b1 = char_to_byte_idx(t, hi);
+            t.replace_range(b0..b1, "");
+            return (sb, lo);
+        } else if ec > sc {
+            blocks.remove(sb);
+            if blocks.is_empty() {
+                blocks.push(WysiwygBlock::empty_paragraph());
+            }
+            let target = sb.min(blocks.len() - 1);
+            return (target, 0);
+        }
+        return (sb, 0);
+    }
+
+    // Cross-block deletion
+    let start_is_text = blocks[sb].text_ref().is_some();
+    let end_suffix: Option<String> = blocks[eb].text_ref().map(|t| {
+        let total = t.chars().count();
+        slice_chars(t, ec.min(total), total)
+    });
+
+    if start_is_text {
+        let prefix = {
+            let t = blocks[sb].text_ref().unwrap();
+            slice_chars(t, 0, sc)
+        };
+        let caret_c = prefix.chars().count();
+        let merged = if let Some(suf) = end_suffix {
+            format!("{}{}", prefix, suf)
+        } else {
+            prefix
+        };
+        if let Some(mt) = blocks[sb].text_mut() {
+            *mt = merged;
+        }
+        // Remove (sb + 1)..=eb
+        blocks.drain((sb + 1)..=eb);
+        (sb, caret_c)
+    } else {
+        // Start block is non-text (Image / Table / Divider)
+        if let Some(suf) = end_suffix {
+            blocks.drain(sb..=eb);
+            blocks.insert(sb, WysiwygBlock::Paragraph { text: suf });
+            (sb, 0)
+        } else {
+            blocks.drain(sb..=eb);
+            if blocks.is_empty() {
+                blocks.push(WysiwygBlock::empty_paragraph());
+            }
+            let target = sb.min(blocks.len() - 1);
+            (target, 0)
+        }
+    }
+}
+
+/// Replace a multi-block selection with typed or pasted text (supports multi-line Markdown).
+/// Returns `(caret_block_idx, caret_char_idx)`.
+pub fn replace_multi_selection_with_text(
+    blocks: &mut Vec<WysiwygBlock>,
+    sel: MultiBlockSelection,
+    replacement: &str,
+) -> (usize, usize) {
+    let (caret_b, caret_c) = delete_multi_selection(blocks, sel);
+    if replacement.is_empty() {
+        return (caret_b, caret_c);
+    }
+
+    // Single-line text: insert directly into the caret block if text-capable
+    if !replacement.contains('\n') {
+        if let Some(t) = blocks.get_mut(caret_b).and_then(|b| b.text_mut()) {
+            let b_idx = char_to_byte_idx(t, caret_c);
+            t.insert_str(b_idx, replacement);
+            return (caret_b, caret_c + replacement.chars().count());
+        }
+    }
+
+    // Multi-line or non-text caret block: parse pasted Markdown into blocks and splice
+    let mut pasted = parse_markdown_blocks(replacement);
+    if pasted.is_empty() {
+        return (caret_b, caret_c);
+    }
+
+    if let Some(cur_text) = blocks[caret_b].text_ref().map(|s| s.to_string()) {
+        let prefix = slice_chars(&cur_text, 0, caret_c);
+        let suffix = slice_chars(&cur_text, caret_c, cur_text.chars().count());
+
+        if let Some(first_t) = pasted[0].text_mut() {
+            if !prefix.is_empty() {
+                first_t.insert_str(0, &prefix);
+            }
+        } else if !prefix.is_empty() {
+            pasted.insert(0, WysiwygBlock::Paragraph { text: prefix });
+        }
+
+        let last_idx = pasted.len() - 1;
+        let final_c = if let Some(last_t) = pasted[last_idx].text_mut() {
+            let end_before_suf = last_t.chars().count();
+            if !suffix.is_empty() {
+                last_t.push_str(&suffix);
+            }
+            end_before_suf
+        } else {
+            if !suffix.is_empty() {
+                pasted.push(WysiwygBlock::Paragraph { text: suffix });
+            }
+            0
+        };
+
+        let pasted_len = pasted.len();
+        blocks.splice(caret_b..=caret_b, pasted);
+        (caret_b + pasted_len - 1, final_c)
+    } else {
+        let pasted_len = pasted.len();
+        let final_c = pasted
+            .last()
+            .and_then(|b| b.text_ref())
+            .map(|s| s.chars().count())
+            .unwrap_or(0);
+        let insert_at = (caret_b + 1).min(blocks.len());
+        blocks.splice(insert_at..insert_at, pasted);
+        (insert_at + pasted_len - 1, final_c)
+    }
+}
+
+/// Build a mapping table between visual characters (with inline Markdown delimiters
+/// hidden via `parse_inline_spans`) and source characters in `source`.
+/// Returns `visual_to_source: Vec<usize>` where `visual_to_source[v]` is the source
+/// char index corresponding to visual char `v` (length = `visual_chars + 1`).
+pub fn build_visual_source_char_map(source: &str) -> Vec<usize> {
+    let spans = parse_inline_spans(source);
+    let src_chars: Vec<char> = source.chars().collect();
+    let mut map = Vec::new();
+    let mut src_pos = 0usize;
+
+    for sp in &spans {
+        for v_ch in sp.text.chars() {
+            // Find matching character forward in `src_chars` (skipping Markdown syntax delimiters)
+            let mut found = None;
+            let mut scan = src_pos;
+            while scan < src_chars.len() {
+                if src_chars[scan] == v_ch {
+                    found = Some(scan);
+                    break;
+                }
+                scan += 1;
+            }
+            if let Some(pos) = found {
+                map.push(pos);
+                src_pos = pos + 1;
+            } else {
+                map.push(src_pos.min(src_chars.len()));
+            }
+        }
+    }
+    map.push(src_chars.len());
+    map
+}
+
+/// Map a visual character index (from pure WYSIWYG rich galley) to source char index.
+pub fn visual_to_source_char_idx(source: &str, visual_idx: usize) -> usize {
+    let map = build_visual_source_char_map(source);
+    map.get(visual_idx)
+        .copied()
+        .unwrap_or_else(|| source.chars().count())
+}
+
+/// Map a source character index to visual character index (for painting selection over pure WYSIWYG galley).
+pub fn source_to_visual_char_idx(source: &str, source_idx: usize) -> usize {
+    let map = build_visual_source_char_map(source);
+    match map.binary_search(&source_idx) {
+        Ok(v) => v,
+        Err(v) => v.min(map.len().saturating_sub(1)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1605,5 +1919,57 @@ fn main() {
         assert_eq!(media.len(), 2);
         assert!(matches!(&media[0], DocumentMedia::Image { alt, src, .. } if alt == "다이어그램" && src == "img/a.png"));
         assert!(matches!(&media[1], DocumentMedia::Mermaid { code, .. } if code.contains("A-->B")));
+    }
+
+    #[test]
+    fn multi_block_selection_extract_delete_and_replace() {
+        let mut blocks = parse_markdown_blocks("# 제목입니다\n\n첫째 문단입니다\n\n둘째 문단입니다\n\n셋째 문단입니다");
+        assert_eq!(blocks.len(), 4);
+
+        // Select from block 1 char 3 ("문단입니다") across block 2 to block 3 char 3 ("셋째 ")
+        let sel = MultiBlockSelection {
+            anchor: (1, 3),
+            head: (3, 3),
+        };
+        let copied = extract_multi_selection_markdown(&blocks, sel);
+        assert_eq!(copied, "문단입니다\n\n둘째 문단입니다\n\n셋째 ");
+
+        // Delete selection -> merges prefix of block 1 ("첫째 ") + suffix of block 3 ("문단입니다")
+        let (cb, cc) = delete_multi_selection(&mut blocks, sel);
+        assert_eq!((cb, cc), (1, 3));
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(
+            blocks[1],
+            WysiwygBlock::Paragraph {
+                text: "첫째 문단입니다".to_string()
+            }
+        );
+
+        // Replace across block 0 and block 1 with pasted Markdown
+        let sel2 = MultiBlockSelection {
+            anchor: (0, 2),
+            head: (1, 3),
+        };
+        let (rb, rc) = replace_multi_selection_with_text(&mut blocks, sel2, " 교체됨");
+        assert_eq!((rb, rc), (0, 6));
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            blocks[0],
+            WysiwygBlock::Heading {
+                level: 1,
+                text: "제목 교체됨문단입니다".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn visual_source_char_mapping_hides_markdown_markers() {
+        let src = "안녕 **굵은** 글씨";
+        // Visual text is "안녕 굵은 글씨" (8 chars)
+        // Visual index 3 ('굵') maps to source index 5 ('굵' after "안녕 **")
+        assert_eq!(visual_to_source_char_idx(src, 0), 0);
+        assert_eq!(visual_to_source_char_idx(src, 3), 5);
+        assert_eq!(visual_to_source_char_idx(src, 5), 9); // ' ' after "**"
+        assert_eq!(source_to_visual_char_idx(src, 5), 3);
     }
 }
