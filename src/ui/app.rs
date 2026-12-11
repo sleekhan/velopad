@@ -2204,11 +2204,6 @@ impl VeloPadApp {
                                 self.active_doc_mut().insert_blank_line(false);
                                 ui.close_menu();
                             }
-                            if ui.button(t.edit_rm_empty).clicked() {
-                                self.macro_engine.record(MacroAction::RemoveEmptyLines(false));
-                                self.active_doc_mut().remove_empty_lines(false);
-                                ui.close_menu();
-                            }
                             if ui.button(t.edit_rm_blank).clicked() {
                                 self.macro_engine.record(MacroAction::RemoveEmptyLines(true));
                                 self.active_doc_mut().remove_empty_lines(true);
@@ -4116,7 +4111,39 @@ impl VeloPadApp {
                     .interactive(!read_only)
                     .layouter(&mut layouter);
 
+                let pre_rc_selection = doc.selection_chars;
+                let pre_rc_cursor = doc.cursor_char;
+                let secondary_pointer = ui.input(|i| {
+                    i.pointer.button_pressed(egui::PointerButton::Secondary)
+                        || i.pointer.button_down(egui::PointerButton::Secondary)
+                        || i.pointer.button_released(egui::PointerButton::Secondary)
+                });
+
                 let output = text_edit.show(ui);
+
+                // egui 0.29's TextCursorState::pointer_interaction checks `pointer.any_pressed()`,
+                // which collapses the active selection on right-click. Restore it immediately so
+                // right-click context menu actions (Copy, Cut, Remove Empty Lines, etc.) keep it.
+                let mut preserved_rc_selection = false;
+                if (secondary_pointer || output.response.secondary_clicked())
+                    && pre_rc_selection.is_some()
+                {
+                    if let Some((sa, sb)) = pre_rc_selection {
+                        doc.selection_chars = Some((sa, sb));
+                        doc.cursor_char = pre_rc_cursor;
+                        if let Some(mut state) =
+                            egui::text_edit::TextEditState::load(ui.ctx(), edit_id)
+                        {
+                            state.cursor.set_char_range(Some(CCursorRange::two(
+                                CCursor::new(sa),
+                                CCursor::new(sb),
+                            )));
+                            state.store(ui.ctx(), edit_id);
+                        }
+                        preserved_rc_selection = true;
+                        ui.ctx().request_repaint();
+                    }
+                }
 
                 // Visual fold overlay: dim folded body & paint crisp `[... N lines]` badge on fold header
                 if !active_folds.is_empty() {
@@ -4228,7 +4255,7 @@ impl VeloPadApp {
                             .button(crate::i18n::tx(ui_lang, "Remove Empty Lines in Selection"))
                             .clicked()
                         {
-                            editor_ctx_cmd = Some("rm_blank");
+                            editor_ctx_cmd = Some("rm_empty");
                             ui.close_menu();
                         }
                     }
@@ -4309,12 +4336,8 @@ impl VeloPadApp {
                             editor_ctx_cmd = Some("trim_trailing");
                             ui.close_menu();
                         }
-                        if ui.button(ctx_tr.edit_rm_empty).clicked() {
-                            editor_ctx_cmd = Some("rm_empty");
-                            ui.close_menu();
-                        }
                         if ui.button(ctx_tr.edit_rm_blank).clicked() {
-                            editor_ctx_cmd = Some("rm_blank");
+                            editor_ctx_cmd = Some("rm_empty");
                             ui.close_menu();
                         }
                         if ui.button(ctx_tr.edit_rm_dup).clicked() {
@@ -4395,22 +4418,24 @@ impl VeloPadApp {
                     }
                 });
 
-                if let Some(cc_range) = output.cursor_range {
-                    let a = cc_range.primary.ccursor.index;
-                    let b = cc_range.secondary.ccursor.index;
-                    let prev_cursor = doc.cursor_char;
-                    doc.cursor_char = a;
-                    if a != b {
-                        doc.selection_chars = Some((a.min(b), a.max(b)));
-                    } else {
-                        doc.selection_chars = None;
-                    }
-                    if a != prev_cursor {
-                        // The current-line band & gutter number highlight were painted
-                        // from the cursor position captured *before* this TextEdit pass.
-                        // Repaint immediately so they snap to the line the user just
-                        // clicked instead of lagging until the next blink frame.
-                        ui.ctx().request_repaint();
+                if !preserved_rc_selection {
+                    if let Some(cc_range) = output.cursor_range {
+                        let a = cc_range.primary.ccursor.index;
+                        let b = cc_range.secondary.ccursor.index;
+                        let prev_cursor = doc.cursor_char;
+                        doc.cursor_char = a;
+                        if a != b {
+                            doc.selection_chars = Some((a.min(b), a.max(b)));
+                        } else {
+                            doc.selection_chars = None;
+                        }
+                        if a != prev_cursor {
+                            // The current-line band & gutter number highlight were painted
+                            // from the cursor position captured *before* this TextEdit pass.
+                            // Repaint immediately so they snap to the line the user just
+                            // clicked instead of lagging until the next blink frame.
+                            ui.ctx().request_repaint();
+                        }
                     }
                 }
 
@@ -4664,8 +4689,7 @@ impl VeloPadApp {
                 "move_down" => self.active_doc_mut().move_current_line(false),
                 "join_lines" => self.active_doc_mut().join_lines(),
                 "trim_trailing" => self.active_doc_mut().trim_trailing_space(),
-                "rm_empty" => self.active_doc_mut().remove_empty_lines(false),
-                "rm_blank" => self.active_doc_mut().remove_empty_lines(true),
+                "rm_empty" => self.active_doc_mut().remove_empty_lines(true),
                 "rm_dup" => self.active_doc_mut().remove_duplicate_lines(false),
                 "sort_asc" => self.active_doc_mut().sort_lines(SortKind::LexAsc),
                 "sort_desc" => self.active_doc_mut().sort_lines(SortKind::LexDesc),
@@ -5055,6 +5079,14 @@ impl VeloPadApp {
                     ui.fonts(|f| f.layout_job(job))
                 };
 
+                let pre_rc_sel = doc.large_window_selection;
+                let pre_rc_cur = doc.large_window_cursor_char;
+                let secondary_pointer = ui.input(|i| {
+                    i.pointer.button_pressed(egui::PointerButton::Secondary)
+                        || i.pointer.button_down(egui::PointerButton::Secondary)
+                        || i.pointer.button_released(egui::PointerButton::Secondary)
+                });
+
                 let output = TextEdit::multiline(&mut doc.large_window_text)
                     .id(edit_id)
                     .font(font_id.clone())
@@ -5068,18 +5100,41 @@ impl VeloPadApp {
                     .layouter(&mut layouter)
                     .show(ui);
 
-                if let Some(cc_range) = output.cursor_range {
-                    let a = cc_range.primary.ccursor.index;
-                    let b = cc_range.secondary.ccursor.index;
-                    let prev = doc.large_window_cursor_char;
-                    doc.large_window_cursor_char = a;
-                    doc.large_window_selection = if a != b {
-                        Some((a.min(b), a.max(b)))
-                    } else {
-                        None
-                    };
-                    if a != prev {
+                let mut preserved_rc_sel = false;
+                if (secondary_pointer || output.response.secondary_clicked())
+                    && pre_rc_sel.is_some()
+                {
+                    if let Some((sa, sb)) = pre_rc_sel {
+                        doc.large_window_selection = Some((sa, sb));
+                        doc.large_window_cursor_char = pre_rc_cur;
+                        if let Some(mut state) =
+                            egui::text_edit::TextEditState::load(ui.ctx(), edit_id)
+                        {
+                            state.cursor.set_char_range(Some(CCursorRange::two(
+                                CCursor::new(sa),
+                                CCursor::new(sb),
+                            )));
+                            state.store(ui.ctx(), edit_id);
+                        }
+                        preserved_rc_sel = true;
                         ui.ctx().request_repaint();
+                    }
+                }
+
+                if !preserved_rc_sel {
+                    if let Some(cc_range) = output.cursor_range {
+                        let a = cc_range.primary.ccursor.index;
+                        let b = cc_range.secondary.ccursor.index;
+                        let prev = doc.large_window_cursor_char;
+                        doc.large_window_cursor_char = a;
+                        doc.large_window_selection = if a != b {
+                            Some((a.min(b), a.max(b)))
+                        } else {
+                            None
+                        };
+                        if a != prev {
+                            ui.ctx().request_repaint();
+                        }
                     }
                 }
 
