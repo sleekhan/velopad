@@ -1744,7 +1744,10 @@ fn render_inline_text_edit(
     pending_cursor_range: &mut Option<(usize, usize)>,
     commands: &mut Vec<BlockCommand>,
 ) -> bool {
-    // Capture Enter / Backspace / Tab before TextEdit consumes them when focused
+    // Capture Enter / Backspace / Tab before TextEdit consumes them when focused,
+    // but never steal keys while IME is actively composing (non-empty Preedit without
+    // Commit/Disabled), and defer computing the Enter split position until AFTER
+    // TextEdit::show() processes any same-frame IME Commit (e.g. macOS Korean IME).
     let is_focused_now = ui.memory(|m| m.has_focus(block_id));
     let mut enter_pressed = false;
     let mut backspace_at_zero = false;
@@ -1756,31 +1759,37 @@ fn render_inline_text_edit(
             .map(|r| (r.primary.index, r.secondary.index));
 
         ui.ctx().input_mut(|i| {
-            if split_on_enter && !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Enter) {
-                enter_pressed = true;
-            } else if i.key_pressed(Key::Backspace) {
-                if let Some((a, b)) = cur_cursor {
-                    if a == 0 && b == 0 {
-                        i.consume_key(Modifiers::NONE, Key::Backspace);
-                        backspace_at_zero = true;
+            let has_active_ime_preedit = i.events.iter().any(|ev| {
+                matches!(ev, egui::Event::Ime(egui::ImeEvent::Preedit(s)) if !s.is_empty())
+            }) && !i.events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    egui::Event::Ime(egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled)
+                )
+            });
+
+            if !has_active_ime_preedit {
+                if split_on_enter
+                    && !i.modifiers.shift
+                    && i.consume_key(Modifiers::NONE, Key::Enter)
+                {
+                    enter_pressed = true;
+                } else if i.key_pressed(Key::Backspace) {
+                    if let Some((a, b)) = cur_cursor {
+                        if a == 0 && b == 0 {
+                            i.consume_key(Modifiers::NONE, Key::Backspace);
+                            backspace_at_zero = true;
+                        }
                     }
+                } else if allow_tab_indent && i.consume_key(Modifiers::SHIFT, Key::Tab) {
+                    tab_delta = -1;
+                } else if allow_tab_indent && i.consume_key(Modifiers::NONE, Key::Tab) {
+                    tab_delta = 1;
                 }
-            } else if allow_tab_indent && i.consume_key(Modifiers::SHIFT, Key::Tab) {
-                tab_delta = -1;
-            } else if allow_tab_indent && i.consume_key(Modifiers::NONE, Key::Tab) {
-                tab_delta = 1;
             }
         });
 
-        if enter_pressed {
-            let split_at = cur_cursor
-                .map(|(a, b)| a.min(b))
-                .unwrap_or_else(|| text.chars().count());
-            commands.push(BlockCommand::SplitBlock {
-                idx,
-                cursor_char: split_at,
-            });
-        } else if backspace_at_zero {
+        if backspace_at_zero {
             commands.push(BlockCommand::BackspaceAtStart(idx));
         } else if tab_delta != 0 {
             commands.push(BlockCommand::IndentDelta(idx, tab_delta));
@@ -1796,6 +1805,20 @@ fn render_inline_text_edit(
         .text_color(color)
         .hint_text(hint)
         .show(ui);
+
+    if enter_pressed {
+        // Use the post-TextEdit cursor range so any same-frame IME Commit
+        // (such as finalizing the last Hangul syllable on macOS) stays on
+        // the current line instead of being split onto the next block.
+        let split_at = out
+            .cursor_range
+            .map(|r| r.primary.ccursor.index.max(r.secondary.ccursor.index))
+            .unwrap_or_else(|| text.chars().count());
+        commands.push(BlockCommand::SplitBlock {
+            idx,
+            cursor_char: split_at,
+        });
+    }
 
     if want_focus {
         out.response.request_focus();
