@@ -145,41 +145,40 @@ pub fn render_left_panels(app: &mut VeloPadApp, ctx: &egui::Context) {
                     });
                 });
                 ui.separator();
-                let mut select_idx: Option<(bool, usize)> = None;
+                let mut select_idx: Option<(usize, usize)> = None;
+                let leaf_ids = app.split_tree.leaf_ids();
+                let show_pane_headers = leaf_ids.len() > 1;
                 ScrollArea::vertical()
                     .id_salt("doc_list_scroll")
                     .auto_shrink([false, false])
                     .max_width(ui.available_width())
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        for (i, doc) in app.primary_docs.iter().enumerate() {
-                            let is_active = !app.focus_secondary && i == app.active_primary;
-                            let marker = if doc.is_dirty { "* " } else { "  " };
-                            let label = format!("{}{}", marker, doc.title);
-                            if ui.selectable_label(is_active, label).clicked() {
-                                select_idx = Some((false, i));
-                            }
-                        }
-                        if app.split_view && !app.secondary_docs.is_empty() {
-                            ui.separator();
-                            ui.colored_label(muted, tx(lang, "View 2"));
-                            for (i, doc) in app.secondary_docs.iter().enumerate() {
-                                let is_active = app.focus_secondary && i == app.active_secondary;
-                                let marker = if doc.is_dirty { "* " } else { "  " };
-                                let label = format!("{}{}", marker, doc.title);
-                                if ui.selectable_label(is_active, label).clicked() {
-                                    select_idx = Some((true, i));
+                        for (p_ord, pane_id) in leaf_ids.iter().enumerate() {
+                            if let Some(pane) = app.pane_by_id(*pane_id) {
+                                if show_pane_headers {
+                                    if p_ord > 0 {
+                                        ui.separator();
+                                    }
+                                    ui.colored_label(
+                                        muted,
+                                        format!("{} {}", tx(lang, "Pane"), p_ord + 1),
+                                    );
+                                }
+                                for (i, doc) in pane.docs.iter().enumerate() {
+                                    let is_active =
+                                        app.active_pane_id == *pane_id && i == pane.active;
+                                    let marker = if doc.is_dirty { "* " } else { "  " };
+                                    let label = format!("{}{}", marker, doc.title);
+                                    if ui.selectable_label(is_active, label).clicked() {
+                                        select_idx = Some((*pane_id, i));
+                                    }
                                 }
                             }
                         }
                     });
-                if let Some((sec, idx)) = select_idx {
-                    app.focus_secondary = sec;
-                    if sec {
-                        app.active_secondary = idx;
-                    } else {
-                        app.active_primary = idx;
-                    }
+                if let Some((pane_id, idx)) = select_idx {
+                    app.focus_doc(pane_id, idx);
                 }
             }
         });
@@ -1626,8 +1625,7 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
             .resizable(true)
             .show(ctx, |ui| {
                 let titles: Vec<String> = app
-                    .primary_docs
-                    .iter()
+                    .all_docs()
                     .enumerate()
                     .map(|(i, d)| format!("#{}: {}", i + 1, d.title))
                     .collect();
@@ -1663,8 +1661,16 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
                     };
                     (disk, doc.text.clone())
                 } else {
-                    let l = app.primary_docs.get(app.compare_left_idx).map(|d| d.text.clone()).unwrap_or_default();
-                    let r = app.primary_docs.get(app.compare_right_idx).map(|d| d.text.clone()).unwrap_or_default();
+                    let l = app
+                        .all_docs()
+                        .nth(app.compare_left_idx)
+                        .map(|d| d.text.clone())
+                        .unwrap_or_default();
+                    let r = app
+                        .all_docs()
+                        .nth(app.compare_right_idx)
+                        .map(|d| d.text.clone())
+                        .unwrap_or_default();
                     (l, r)
                 };
 

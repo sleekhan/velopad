@@ -1,5 +1,6 @@
 use crate::core::document::Document;
 use crate::core::encoding::{EolMode, FileEncoding};
+use crate::core::split_layout::SplitNode;
 use crate::storage::config::{app_data_dir, session_path};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -25,6 +26,8 @@ pub struct SessionTab {
     pub pinned: bool,
     pub read_only: bool,
     pub in_secondary_view: bool,
+    #[serde(default)]
+    pub pane_id: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -33,6 +36,12 @@ pub struct SessionFile {
     pub active_primary: usize,
     pub active_secondary: usize,
     pub split_view: bool,
+    #[serde(default)]
+    pub split_tree: Option<SplitNode>,
+    #[serde(default)]
+    pub pane_actives: Vec<(usize, usize)>,
+    #[serde(default)]
+    pub active_pane_id: usize,
 }
 
 pub fn backup_dir() -> PathBuf {
@@ -102,6 +111,7 @@ pub fn save_snapshot(
                 pinned: d.pinned,
                 read_only: d.read_only,
                 in_secondary_view: in_sec,
+                pane_id: if in_sec { 1 } else { 0 },
             });
         }
     }
@@ -111,6 +121,9 @@ pub fn save_snapshot(
         active_primary,
         active_secondary,
         split_view,
+        split_tree: None,
+        pane_actives: Vec::new(),
+        active_pane_id: 0,
     };
 
     let json = serde_json::to_string_pretty(&session).map_err(|e| e.to_string())?;
@@ -145,6 +158,105 @@ pub fn save_default_snapshot(
         active_primary,
         active_secondary,
         split_view,
+        enable_backup,
+    )
+}
+
+/// Persist multi-pane session manifest + individual `.bak` snapshots for every unsaved/modified tab.
+pub fn save_multi_pane_snapshot(
+    manifest_path: &Path,
+    bak_dir: &Path,
+    panes: &[(usize, &[Document], usize)],
+    split_tree: &SplitNode,
+    active_pane_id: usize,
+    enable_backup: bool,
+) -> Result<(), String> {
+    std::fs::create_dir_all(bak_dir).map_err(|e| format!("Create backup dir failed: {}", e))?;
+
+    let mut tabs = Vec::new();
+    let mut live_bak_files = HashSet::new();
+    let mut pane_actives = Vec::with_capacity(panes.len());
+
+    let primary_id = panes.first().map(|(id, _, _)| *id).unwrap_or(0);
+    let mut active_primary = 0usize;
+    let mut active_secondary = 0usize;
+
+    for (idx, &(pane_id, list, act)) in panes.iter().enumerate() {
+        pane_actives.push((pane_id, act));
+        if idx == 0 {
+            active_primary = act;
+        } else if idx == 1 {
+            active_secondary = act;
+        }
+        for d in list {
+            let needs_backup =
+                enable_backup && (d.path.is_none() || d.is_dirty) && d.text.len() <= 16 * 1024 * 1024;
+            let backup_file = if needs_backup {
+                let fname = format!("tab_{}.bak", d.id);
+                let bak_path = bak_dir.join(&fname);
+                atomic_write_bytes(&bak_path, d.text.as_bytes())?;
+                live_bak_files.insert(fname.clone());
+                Some(fname)
+            } else {
+                None
+            };
+
+            tabs.push(SessionTab {
+                doc_id: d.id,
+                title: d.title.clone(),
+                path: d.path.clone(),
+                backup_text: None,
+                backup_file,
+                encoding: d.encoding,
+                eol: d.eol,
+                language: d.language.clone(),
+                cursor_char: d.cursor_char,
+                bookmarks: d.bookmarks.iter().copied().collect(),
+                pinned: d.pinned,
+                read_only: d.read_only,
+                in_secondary_view: pane_id != primary_id,
+                pane_id,
+            });
+        }
+    }
+
+    let session = SessionFile {
+        tabs,
+        active_primary,
+        active_secondary,
+        split_view: panes.len() > 1,
+        split_tree: Some(split_tree.clone()),
+        pane_actives,
+        active_pane_id,
+    };
+
+    let json = serde_json::to_string_pretty(&session).map_err(|e| e.to_string())?;
+    atomic_write_bytes(manifest_path, json.as_bytes())?;
+
+    if let Ok(entries) = std::fs::read_dir(bak_dir) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if fname.ends_with(".bak") && !live_bak_files.contains(&fname) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub fn save_default_multi_pane_snapshot(
+    panes: &[(usize, &[Document], usize)],
+    split_tree: &SplitNode,
+    active_pane_id: usize,
+    enable_backup: bool,
+) -> Result<(), String> {
+    save_multi_pane_snapshot(
+        &session_path(),
+        &backup_dir(),
+        panes,
+        split_tree,
+        active_pane_id,
         enable_backup,
     )
 }

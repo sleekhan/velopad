@@ -51,6 +51,7 @@ pub enum ShortcutAction {
     ZoomOut,
     ZoomReset,
     SplitView,
+    SplitDown,
     MarkdownPreview,
     MarkdownWysiwyg,
     // Tools / Macro / Settings
@@ -116,6 +117,7 @@ impl ShortcutAction {
             ZoomOut,
             ZoomReset,
             SplitView,
+            SplitDown,
             MarkdownPreview,
             MarkdownWysiwyg,
             CompareDiff,
@@ -142,7 +144,7 @@ impl ShortcutAction {
             | NextBookmark | PrevBookmark => {
                 ShortcutCategory::Search
             }
-            WordWrap | ZoomIn | ZoomOut | ZoomReset | SplitView | MarkdownPreview | MarkdownWysiwyg => {
+            WordWrap | ZoomIn | ZoomOut | ZoomReset | SplitView | SplitDown | MarkdownPreview | MarkdownWysiwyg => {
                 ShortcutCategory::View
             }
             CompareDiff | MacroToggleRecord | MacroPlayback | RunCommand | Preferences
@@ -192,7 +194,8 @@ impl ShortcutAction {
             ZoomIn => "Zoom In",
             ZoomOut => "Zoom Out",
             ZoomReset => "Reset Zoom",
-            SplitView => "Toggle Split / Clone View",
+            SplitView => "Split Right (Left / Right)",
+            SplitDown => "Split Down (Top / Bottom)",
             MarkdownPreview => "Markdown / Mermaid Preview",
             MarkdownWysiwyg => "Markdown WYSIWYG Editor",
             CompareDiff => "Compare / Diff Tool",
@@ -247,7 +250,8 @@ impl ShortcutAction {
             ZoomIn => "확대",
             ZoomOut => "축소",
             ZoomReset => "기본 배율 복원",
-            SplitView => "문서 분할 / 복제 보기",
+            SplitView => "좌우 창 분할 (Split Right)",
+            SplitDown => "상하 창 분할 (Split Down)",
             MarkdownPreview => "마크다운 / Mermaid 미리보기",
             MarkdownWysiwyg => "마크다운 WYSIWYG 에디터",
             CompareDiff => "문서 비교 / Diff",
@@ -395,6 +399,7 @@ impl Default for ShortcutMap {
             (ZoomOut, KeyChord::new(true, false, false, false, "Minus")),
             (ZoomReset, KeyChord::new(true, false, false, false, "Num0")),
             (SplitView, KeyChord::new(true, false, false, false, "Backslash")),
+            (SplitDown, KeyChord::new(true, true, false, false, "Backslash")),
             (MarkdownPreview, KeyChord::new(true, true, false, false, "M")),
             (MarkdownWysiwyg, KeyChord::new(true, true, false, false, "E")),
             (CompareDiff, KeyChord::new(false, false, true, false, "D")),

@@ -5,6 +5,7 @@ use crate::core::search::{
     collect_hits_in_text, find_all_ranges, find_in_files_streaming, find_next,
     replace_all_in_text, replace_in_files_streaming, SearchHit, SearchJobUpdate, SearchQuery,
 };
+use crate::core::split_layout::{SplitDir, SplitNode, SplitPreset};
 use crate::core::tools::{
     ascii_to_hex, base64_decode, base64_encode, execute_shell_command, expand_run_variables,
     hex_to_ascii, json_minify, json_pretty, md5_hex, parse_function_list, sha256_hex, url_decode,
@@ -16,8 +17,8 @@ use crate::core::updater::{
 use crate::i18n::{tr, Tr, UiLang};
 use crate::platform::macos_bridge;
 use crate::storage::backup::{
-    backup_dir, load_session, read_tab_backup, save_default_snapshot, save_manual_session,
-    SessionFile, SessionTab,
+    backup_dir, load_session, read_tab_backup, save_default_multi_pane_snapshot,
+    save_manual_session, SessionFile, SessionTab,
 };
 use crate::storage::config::{
     load_settings, macros_path, push_recent, save_settings, session_path, AppSettings,
@@ -45,6 +46,13 @@ pub enum FindDialogTab {
     Mark,
 }
 
+#[derive(Debug, Clone)]
+pub struct EditorPane {
+    pub id: usize,
+    pub docs: Vec<Document>,
+    pub active: usize,
+}
+
 pub struct VeloPadApp {
     pub settings: AppSettings,
     pub themes: Vec<NppTheme>,
@@ -55,13 +63,11 @@ pub struct VeloPadApp {
     pub next_untitled_num: usize,
     pub next_clone_group: u64,
 
-    // Dual view support (Notepad++ View 1 & View 2)
-    pub primary_docs: Vec<Document>,
-    pub active_primary: usize,
-    pub secondary_docs: Vec<Document>,
-    pub active_secondary: usize,
-    pub split_view: bool,
-    pub focus_secondary: bool,
+    // Multi-pane recursive split view (Left/Right, Top/Bottom, Grid, 3+ panes)
+    pub panes: Vec<EditorPane>,
+    pub active_pane_id: usize,
+    pub next_pane_id: usize,
+    pub split_tree: SplitNode,
     pub shared_scroll_y: f32,
 
     // Search & Find
@@ -146,8 +152,8 @@ pub struct VeloPadApp {
     pub request_quit_now: bool,
     // External file modification / deletion prompt: (doc id, deleted?)
     pub external_prompt: Option<(u64, bool)>,
-    // Tab drag-reorder state: (is_secondary, dragged index)
-    pub tab_drag: Option<(bool, usize)>,
+    // Tab drag-reorder state: (pane_id, dragged index)
+    pub tab_drag: Option<(usize, usize)>,
     /// Request keyboard focus for the active editor on the next frame.
     pub pending_editor_focus: bool,
     /// Timestamp of the last IME Commit that inserted a space (guards against
@@ -191,12 +197,14 @@ impl VeloPadApp {
             next_doc_id: 1,
             next_untitled_num: 1,
             next_clone_group: 1,
-            primary_docs: Vec::new(),
-            active_primary: 0,
-            secondary_docs: Vec::new(),
-            active_secondary: 0,
-            split_view: false,
-            focus_secondary: false,
+            panes: vec![EditorPane {
+                id: 0,
+                docs: Vec::new(),
+                active: 0,
+            }],
+            active_pane_id: 0,
+            next_pane_id: 1,
+            split_tree: SplitNode::Leaf(0),
             shared_scroll_y: 0.0,
             search_query: SearchQuery::default(),
             show_find_dialog: false,
@@ -289,7 +297,7 @@ impl VeloPadApp {
             app.open_path_or_folder(&p);
         }
 
-        if app.primary_docs.is_empty() {
+        if app.panes.iter().all(|p| p.docs.is_empty()) {
             app.new_tab();
         }
 
@@ -427,12 +435,14 @@ impl VeloPadApp {
             h ^= v;
             h = h.wrapping_mul(1099511628211);
         };
-        mix(self.primary_docs.len() as u64);
-        mix(self.secondary_docs.len() as u64);
-        mix(self.active_primary as u64);
-        mix(self.active_secondary as u64);
-        mix(self.split_view as u64);
-        for d in self.primary_docs.iter().chain(self.secondary_docs.iter()) {
+        mix(self.panes.len() as u64);
+        mix(self.active_pane_id as u64);
+        for p in &self.panes {
+            mix(p.id as u64);
+            mix(p.docs.len() as u64);
+            mix(p.active as u64);
+        }
+        for d in self.all_docs() {
             mix(d.id);
             mix(d.edit_revision);
             mix(d.text.len() as u64);
@@ -451,12 +461,15 @@ impl VeloPadApp {
         if !(self.settings.restore_session || self.settings.auto_backup) {
             return;
         }
-        if save_default_snapshot(
-            &self.primary_docs,
-            &self.secondary_docs,
-            self.active_primary,
-            self.active_secondary,
-            self.split_view,
+        let pane_slices: Vec<(usize, &[Document], usize)> = self
+            .panes
+            .iter()
+            .map(|p| (p.id, p.docs.as_slice(), p.active))
+            .collect();
+        if save_default_multi_pane_snapshot(
+            &pane_slices,
+            &self.split_tree,
+            self.active_pane_id,
             self.settings.auto_backup,
         )
         .is_ok()
@@ -587,24 +600,46 @@ impl VeloPadApp {
         ctx.set_visuals(visuals);
     }
 
+    pub fn is_split(&self) -> bool {
+        self.panes.len() > 1
+    }
+
+    pub fn pane_index(&self, pane_id: usize) -> Option<usize> {
+        self.panes.iter().position(|p| p.id == pane_id)
+    }
+
+    pub fn pane_by_id(&self, pane_id: usize) -> Option<&EditorPane> {
+        self.panes.iter().find(|p| p.id == pane_id)
+    }
+
+    pub fn pane_by_id_mut(&mut self, pane_id: usize) -> Option<&mut EditorPane> {
+        self.panes.iter_mut().find(|p| p.id == pane_id)
+    }
+
+    pub fn active_pane_index(&self) -> usize {
+        self.pane_index(self.active_pane_id).unwrap_or(0)
+    }
+
+    pub fn all_docs(&self) -> impl Iterator<Item = &Document> {
+        self.panes.iter().flat_map(|p| p.docs.iter())
+    }
+
+    pub fn all_docs_mut(&mut self) -> impl Iterator<Item = &mut Document> {
+        self.panes.iter_mut().flat_map(|p| p.docs.iter_mut())
+    }
+
     pub fn active_doc(&self) -> &Document {
-        if self.focus_secondary && !self.secondary_docs.is_empty() {
-            let i = self.active_secondary.min(self.secondary_docs.len() - 1);
-            &self.secondary_docs[i]
-        } else {
-            let i = self.active_primary.min(self.primary_docs.len().saturating_sub(1));
-            &self.primary_docs[i]
-        }
+        let pi = self.active_pane_index();
+        let pane = &self.panes[pi];
+        let i = pane.active.min(pane.docs.len().saturating_sub(1));
+        &pane.docs[i]
     }
 
     pub fn active_doc_mut(&mut self) -> &mut Document {
-        if self.focus_secondary && !self.secondary_docs.is_empty() {
-            let i = self.active_secondary.min(self.secondary_docs.len() - 1);
-            &mut self.secondary_docs[i]
-        } else {
-            let i = self.active_primary.min(self.primary_docs.len().saturating_sub(1));
-            &mut self.primary_docs[i]
-        }
+        let pi = self.active_pane_index();
+        let pane = &mut self.panes[pi];
+        let i = pane.active.min(pane.docs.len().saturating_sub(1));
+        &mut pane.docs[i]
     }
 
     pub fn new_tab(&mut self) {
@@ -613,14 +648,9 @@ impl VeloPadApp {
         let num = self.next_untitled_num;
         self.next_untitled_num += 1;
         let doc = Document::new_untitled(id, num);
-        if self.focus_secondary && self.split_view {
-            self.secondary_docs.push(doc);
-            self.active_secondary = self.secondary_docs.len() - 1;
-        } else {
-            self.primary_docs.push(doc);
-            self.active_primary = self.primary_docs.len() - 1;
-            self.focus_secondary = false;
-        }
+        let pi = self.active_pane_index();
+        self.panes[pi].docs.push(doc);
+        self.panes[pi].active = self.panes[pi].docs.len() - 1;
         self.flush_backup_now();
     }
 
@@ -648,45 +678,34 @@ impl VeloPadApp {
 
     pub fn open_file_path(&mut self, path: &Path) {
         let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if let Some(idx) = self
-            .primary_docs
-            .iter()
-            .position(|d| d.path.as_deref() == Some(canon.as_path()))
-        {
-            self.active_primary = idx;
-            self.focus_secondary = false;
-            return;
-        }
-        if let Some(idx) = self
-            .secondary_docs
-            .iter()
-            .position(|d| d.path.as_deref() == Some(canon.as_path()))
-        {
-            self.active_secondary = idx;
-            self.focus_secondary = true;
-            self.split_view = true;
-            return;
+        for pane in &mut self.panes {
+            if let Some(idx) = pane
+                .docs
+                .iter()
+                .position(|d| d.path.as_deref() == Some(canon.as_path()))
+            {
+                pane.active = idx;
+                self.active_pane_id = pane.id;
+                return;
+            }
         }
 
         let id = self.next_doc_id;
         self.next_doc_id += 1;
         match Document::from_file(id, &canon, &self.syntax) {
             Ok(doc) => {
-                if self.primary_docs.len() == 1
-                    && self.primary_docs[0].path.is_none()
-                    && !self.primary_docs[0].is_dirty
-                    && self.primary_docs[0].text.is_empty()
-                    && !self.focus_secondary
+                let pi = self.active_pane_index();
+                let pane = &mut self.panes[pi];
+                if pane.docs.len() == 1
+                    && pane.docs[0].path.is_none()
+                    && !pane.docs[0].is_dirty
+                    && pane.docs[0].text.is_empty()
                 {
-                    self.primary_docs[0] = doc;
-                    self.active_primary = 0;
-                } else if self.focus_secondary && self.split_view {
-                    self.secondary_docs.push(doc);
-                    self.active_secondary = self.secondary_docs.len() - 1;
+                    pane.docs[0] = doc;
+                    pane.active = 0;
                 } else {
-                    self.primary_docs.push(doc);
-                    self.active_primary = self.primary_docs.len() - 1;
-                    self.focus_secondary = false;
+                    pane.docs.push(doc);
+                    pane.active = pane.docs.len() - 1;
                 }
                 push_recent(&mut self.settings, &canon);
                 save_settings(&self.settings);
@@ -727,15 +746,9 @@ impl VeloPadApp {
 
         if let Some(p) = target {
             let res = {
-                let syntax = &self.syntax;
-                let doc = if self.focus_secondary && !self.secondary_docs.is_empty() {
-                    let i = self.active_secondary.min(self.secondary_docs.len() - 1);
-                    &mut self.secondary_docs[i]
-                } else {
-                    let i = self.active_primary.min(self.primary_docs.len() - 1);
-                    &mut self.primary_docs[i]
-                };
-                doc.save_to_path(&p, !copy_only, syntax)
+                let pi = self.active_pane_index();
+                let i = self.panes[pi].active.min(self.panes[pi].docs.len().saturating_sub(1));
+                self.panes[pi].docs[i].save_to_path(&p, !copy_only, &self.syntax)
             };
             match res {
                 Ok(()) => {
@@ -753,11 +766,14 @@ impl VeloPadApp {
 
     pub fn save_all(&mut self) {
         let mut count = 0usize;
-        for doc in self.primary_docs.iter_mut().chain(self.secondary_docs.iter_mut()) {
-            if doc.is_dirty {
-                if let Some(p) = doc.path.clone() {
-                    if doc.save_to_path(&p, true, &self.syntax).is_ok() {
-                        count += 1;
+        let syntax = &self.syntax;
+        for pane in &mut self.panes {
+            for doc in &mut pane.docs {
+                if doc.is_dirty {
+                    if let Some(p) = doc.path.clone() {
+                        if doc.save_to_path(&p, true, syntax).is_ok() {
+                            count += 1;
+                        }
                     }
                 }
             }
@@ -767,33 +783,34 @@ impl VeloPadApp {
 
     // ---- Close / Quit with unsaved-changes confirmation (Notepad++ "Save file?" prompt) ----
 
-    pub fn find_doc_loc(&self, id: u64) -> Option<(bool, usize)> {
-        if let Some(i) = self.primary_docs.iter().position(|d| d.id == id) {
-            return Some((false, i));
+    pub fn find_doc_loc(&self, id: u64) -> Option<(usize, usize)> {
+        for pane in &self.panes {
+            if let Some(i) = pane.docs.iter().position(|d| d.id == id) {
+                return Some((pane.id, i));
+            }
         }
-        self.secondary_docs.iter().position(|d| d.id == id).map(|i| (true, i))
+        None
     }
 
     pub fn doc_by_id(&self, id: u64) -> Option<&Document> {
-        self.primary_docs
-            .iter()
-            .chain(self.secondary_docs.iter())
-            .find(|d| d.id == id)
+        self.all_docs().find(|d| d.id == id)
     }
 
-    pub fn focus_doc(&mut self, secondary: bool, idx: usize) {
-        self.focus_secondary = secondary;
-        if secondary {
-            self.active_secondary = idx;
-        } else {
-            self.active_primary = idx;
+    pub fn focus_doc(&mut self, pane_id: usize, idx: usize) {
+        if let Some(pane) = self.pane_by_id_mut(pane_id) {
+            if !pane.docs.is_empty() {
+                pane.active = idx.min(pane.docs.len() - 1);
+            }
+            self.active_pane_id = pane_id;
         }
     }
 
     /// Request closing a single tab (prompts if it has unsaved changes).
-    pub fn close_tab(&mut self, secondary: bool, idx: usize) {
-        let list = if secondary { &self.secondary_docs } else { &self.primary_docs };
-        if let Some(d) = list.get(idx) {
+    pub fn close_tab(&mut self, pane_id: usize, idx: usize) {
+        let Some(pane) = self.pane_by_id(pane_id) else {
+            return;
+        };
+        if let Some(d) = pane.docs.get(idx) {
             if d.pinned {
                 self.status_message = self.tx("Pinned tabs must be unpinned before closing.").to_string();
                 return;
@@ -807,19 +824,20 @@ impl VeloPadApp {
     pub fn close_all(&mut self, keep_active: bool, unchanged_only: bool) {
         let active_id = self.active_doc().id;
         let ids: Vec<u64> = self
-            .primary_docs
-            .iter()
-            .chain(self.secondary_docs.iter())
+            .all_docs()
             .filter(|d| !d.pinned && !(keep_active && d.id == active_id) && !(unchanged_only && d.is_dirty))
             .map(|d| d.id)
             .collect();
         self.request_close(ids, false);
     }
 
-    /// Close every tab to the left/right of `idx` in the given view.
-    pub fn close_tabs_side(&mut self, secondary: bool, idx: usize, to_right: bool) {
-        let list = if secondary { &self.secondary_docs } else { &self.primary_docs };
-        let ids: Vec<u64> = list
+    /// Close every tab to the left/right of `idx` in the given pane.
+    pub fn close_tabs_side(&mut self, pane_id: usize, idx: usize, to_right: bool) {
+        let Some(pane) = self.pane_by_id(pane_id) else {
+            return;
+        };
+        let ids: Vec<u64> = pane
+            .docs
             .iter()
             .enumerate()
             .filter(|(i, d)| !d.pinned && if to_right { *i > idx } else { *i < idx })
@@ -829,9 +847,7 @@ impl VeloPadApp {
     }
 
     pub fn dirty_doc_ids(&self) -> Vec<u64> {
-        self.primary_docs
-            .iter()
-            .chain(self.secondary_docs.iter())
+        self.all_docs()
             .filter(|d| d.is_dirty)
             .map(|d| d.id)
             .collect()
@@ -865,30 +881,28 @@ impl VeloPadApp {
         let Some(g) = self.doc_by_id(id).and_then(|d| d.clone_group) else {
             return false;
         };
-        self.primary_docs
-            .iter()
-            .chain(self.secondary_docs.iter())
+        self.all_docs()
             .any(|d| d.id != id && d.clone_group == Some(g))
     }
 
     pub fn process_close_queue(&mut self) {
         while let Some(&id) = self.close_queue.first() {
-            let Some((sec, idx)) = self.find_doc_loc(id) else {
+            let Some((pane_id, idx)) = self.find_doc_loc(id) else {
                 self.close_queue.remove(0);
                 continue;
             };
             let needs_prompt = {
-                let d = if sec { &self.secondary_docs[idx] } else { &self.primary_docs[idx] };
+                let d = &self.pane_by_id(pane_id).unwrap().docs[idx];
                 d.is_dirty && !(d.path.is_none() && d.text.is_empty())
             } && (self.quit_after_close || !self.has_clone_twin(id));
             if needs_prompt {
-                self.focus_doc(sec, idx);
+                self.focus_doc(pane_id, idx);
                 self.close_prompt_doc = Some(id);
                 return;
             }
             self.close_queue.remove(0);
             if !self.quit_after_close {
-                self.remove_tab(sec, idx);
+                self.remove_tab(pane_id, idx);
             }
         }
         self.close_prompt_doc = None;
@@ -906,12 +920,11 @@ impl VeloPadApp {
         };
         match choice {
             0 => {
-                if let Some((sec, idx)) = self.find_doc_loc(id) {
-                    self.focus_doc(sec, idx);
+                if let Some((pane_id, idx)) = self.find_doc_loc(id) {
+                    self.focus_doc(pane_id, idx);
                     self.save_active(false, false);
                     let still_dirty = self.doc_by_id(id).map(|d| d.is_dirty).unwrap_or(false);
                     if still_dirty {
-                        // Save dialog cancelled or write failed: keep asking.
                         return;
                     }
                 }
@@ -923,13 +936,13 @@ impl VeloPadApp {
                 if !self.close_queue.is_empty() {
                     self.close_queue.remove(0);
                 }
-                if let Some((sec, idx)) = self.find_doc_loc(id) {
+                if let Some((pane_id, idx)) = self.find_doc_loc(id) {
                     if self.quit_after_close {
-                        // Revert to disk state so nothing stale is snapshotted on exit.
-                        let d = if sec { &mut self.secondary_docs[idx] } else { &mut self.primary_docs[idx] };
-                        d.is_dirty = false;
+                        if let Some(p) = self.pane_by_id_mut(pane_id) {
+                            p.docs[idx].is_dirty = false;
+                        }
                     } else {
-                        self.remove_tab(sec, idx);
+                        self.remove_tab(pane_id, idx);
                     }
                 }
                 self.process_close_queue();
@@ -943,45 +956,35 @@ impl VeloPadApp {
         }
     }
 
-    /// Unconditionally remove a tab (no prompt). Use [`close_tab`] for user actions.
-    pub fn remove_tab(&mut self, secondary: bool, idx: usize) {
-        let list = if secondary {
-            &mut self.secondary_docs
-        } else {
-            &mut self.primary_docs
+    /// Unconditionally remove a tab (no prompt). Automatically collapses empty split panes.
+    pub fn remove_tab(&mut self, pane_id: usize, idx: usize) {
+        let Some(pi) = self.pane_index(pane_id) else {
+            return;
         };
-        if idx >= list.len() {
+        if idx >= self.panes[pi].docs.len() {
             return;
         }
-        list.remove(idx);
-        if secondary {
-            if self.secondary_docs.is_empty() {
-                self.split_view = false;
-                self.focus_secondary = false;
-                self.active_secondary = 0;
-            } else {
-                if idx < self.active_secondary {
-                    self.active_secondary -= 1;
+        self.panes[pi].docs.remove(idx);
+
+        if self.panes[pi].docs.is_empty() {
+            if self.panes.len() > 1 {
+                let neighbor = self
+                    .split_tree
+                    .remove_pane(pane_id)
+                    .unwrap_or_else(|| self.split_tree.first_leaf());
+                self.panes.remove(pi);
+                if self.active_pane_id == pane_id {
+                    self.active_pane_id = neighbor;
                 }
-                self.active_secondary = self.active_secondary.min(self.secondary_docs.len() - 1);
-            }
-        } else if self.primary_docs.is_empty() {
-            if !self.secondary_docs.is_empty() {
-                // View 1 emptied: promote View 2 documents (Notepad++ behaviour)
-                self.primary_docs = std::mem::take(&mut self.secondary_docs);
-                self.active_primary = self.active_secondary.min(self.primary_docs.len() - 1);
-                self.active_secondary = 0;
-                self.split_view = false;
-                self.focus_secondary = false;
             } else {
-                self.focus_secondary = false;
                 self.new_tab();
             }
         } else {
-            if idx < self.active_primary {
-                self.active_primary -= 1;
+            if idx < self.panes[pi].active {
+                self.panes[pi].active -= 1;
             }
-            self.active_primary = self.active_primary.min(self.primary_docs.len() - 1);
+            let len = self.panes[pi].docs.len();
+            self.panes[pi].active = self.panes[pi].active.min(len - 1);
         }
         self.flush_backup_now();
     }
@@ -989,102 +992,245 @@ impl VeloPadApp {
     /// Resolve external file modification/deletion prompt: 0 = Reload, 1 = Keep, 2 = Close Tab.
     pub fn resolve_external_prompt(&mut self, doc_id: u64, deleted: bool, choice: u8) {
         self.external_prompt = None;
-        let Some((sec, idx)) = self.find_doc_loc(doc_id) else {
+        let Some((pane_id, idx)) = self.find_doc_loc(doc_id) else {
             return;
         };
         match choice {
             0 if !deleted => {
-                let res = if sec {
-                    self.secondary_docs[idx].reload_from_disk(&self.syntax)
-                } else {
-                    self.primary_docs[idx].reload_from_disk(&self.syntax)
+                let Some(pi) = self.pane_index(pane_id) else {
+                    return;
                 };
+                let res = self.panes[pi].docs[idx].reload_from_disk(&self.syntax);
                 match res {
                     Ok(()) => self.status_message = "Reloaded from disk.".to_string(),
                     Err(e) => self.status_message = e,
                 }
             }
             2 if deleted => {
-                self.remove_tab(sec, idx);
+                self.remove_tab(pane_id, idx);
             }
             _ => {
-                let d = if sec {
-                    &mut self.secondary_docs[idx]
-                } else {
-                    &mut self.primary_docs[idx]
-                };
-                if deleted {
-                    d.last_disk_mtime = None;
-                    d.is_dirty = true;
-                } else if let Some(ref p) = d.path {
-                    d.last_disk_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+                if let Some(p) = self.pane_by_id_mut(pane_id) {
+                    let d = &mut p.docs[idx];
+                    if deleted {
+                        d.last_disk_mtime = None;
+                        d.is_dirty = true;
+                    } else if let Some(ref path) = d.path {
+                        d.last_disk_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+                    }
                 }
             }
         }
     }
 
-    pub fn move_to_other_view(&mut self, clone: bool) {
-        if self.focus_secondary && !self.secondary_docs.is_empty() {
-            let idx = self.active_secondary.min(self.secondary_docs.len() - 1);
-            if clone {
-                let gid = self.secondary_docs[idx].clone_group.unwrap_or_else(|| {
-                    let g = self.next_clone_group;
-                    self.next_clone_group += 1;
-                    g
-                });
-                self.secondary_docs[idx].clone_group = Some(gid);
-                let mut cloned = self.secondary_docs[idx].clone();
-                cloned.id = self.next_doc_id;
-                self.next_doc_id += 1;
-                self.primary_docs.push(cloned);
-                self.active_primary = self.primary_docs.len() - 1;
-            } else {
-                let doc = self.secondary_docs.remove(idx);
-                self.primary_docs.push(doc);
-                self.active_primary = self.primary_docs.len() - 1;
-                if self.secondary_docs.is_empty() {
-                    self.split_view = false;
-                    self.focus_secondary = false;
-                } else {
-                    self.active_secondary = self.active_secondary.min(self.secondary_docs.len() - 1);
+    // ---- Enhanced Multi-Pane Split View Operations ----
+
+    fn clone_doc_linked(&mut self, pane_pos: usize, doc_idx: usize) -> Document {
+        let gid = self.panes[pane_pos].docs[doc_idx]
+            .clone_group
+            .unwrap_or_else(|| {
+                let g = self.next_clone_group;
+                self.next_clone_group += 1;
+                g
+            });
+        self.panes[pane_pos].docs[doc_idx].clone_group = Some(gid);
+        let mut cloned = self.panes[pane_pos].docs[doc_idx].clone();
+        cloned.id = self.next_doc_id;
+        self.next_doc_id += 1;
+        cloned
+    }
+
+    /// Split a specific pane (`pane_id`) along `dir` (Left/Right or Top/Bottom).
+    pub fn split_pane(&mut self, pane_id: usize, dir: SplitDir, clone: bool) {
+        let Some(pi) = self.pane_index(pane_id) else {
+            return;
+        };
+        if self.panes[pi].docs.is_empty() {
+            return;
+        }
+        let doc_idx = self.panes[pi].active.min(self.panes[pi].docs.len() - 1);
+        let doc_for_new_pane = if !clone && self.panes[pi].docs.len() > 1 {
+            let moved = self.panes[pi].docs.remove(doc_idx);
+            let len = self.panes[pi].docs.len();
+            self.panes[pi].active = self.panes[pi].active.min(len - 1);
+            moved
+        } else {
+            self.clone_doc_linked(pi, doc_idx)
+        };
+
+        let new_id = self.next_pane_id;
+        self.next_pane_id += 1;
+        self.panes.push(EditorPane {
+            id: new_id,
+            docs: vec![doc_for_new_pane],
+            active: 0,
+        });
+        self.split_tree.split_pane(pane_id, new_id, dir);
+        self.active_pane_id = new_id;
+        self.show_markdown_preview = false;
+        self.flush_backup_now();
+    }
+
+    /// Split the currently focused pane along `dir`.
+    pub fn split_active_pane(&mut self, dir: SplitDir, clone: bool) {
+        self.split_pane(self.active_pane_id, dir, clone);
+    }
+
+    /// Close a split pane, safely merging any unique tabs into its surviving neighbor.
+    pub fn close_pane(&mut self, pane_id: usize) {
+        if self.panes.len() <= 1 {
+            return;
+        }
+        let Some(pi) = self.pane_index(pane_id) else {
+            return;
+        };
+        let Some(neighbor_id) = self.split_tree.remove_pane(pane_id) else {
+            return;
+        };
+        let closing = self.panes.remove(pi);
+        if let Some(ni) = self.pane_index(neighbor_id) {
+            for doc in closing.docs {
+                // Skip redundant synchronized clone if a twin is already open elsewhere
+                let is_dup_clone = doc.clone_group.is_some()
+                    && self
+                        .panes
+                        .iter()
+                        .flat_map(|p| p.docs.iter())
+                        .any(|other| other.clone_group == doc.clone_group);
+                if !is_dup_clone {
+                    self.panes[ni].docs.push(doc);
                 }
             }
-        } else if !self.primary_docs.is_empty() {
-            let idx = self.active_primary.min(self.primary_docs.len() - 1);
-            self.split_view = true;
-            if clone {
-                let gid = self.primary_docs[idx].clone_group.unwrap_or_else(|| {
-                    let g = self.next_clone_group;
-                    self.next_clone_group += 1;
-                    g
-                });
-                self.primary_docs[idx].clone_group = Some(gid);
-                let mut cloned = self.primary_docs[idx].clone();
-                cloned.id = self.next_doc_id;
+            if self.panes[ni].docs.is_empty() {
+                let id = self.next_doc_id;
                 self.next_doc_id += 1;
-                self.secondary_docs.push(cloned);
-                self.active_secondary = self.secondary_docs.len() - 1;
-                self.focus_secondary = true;
-            } else if self.primary_docs.len() > 1 {
-                let doc = self.primary_docs.remove(idx);
-                self.secondary_docs.push(doc);
-                self.active_secondary = self.secondary_docs.len() - 1;
-                self.active_primary = self.active_primary.min(self.primary_docs.len() - 1);
-                self.focus_secondary = true;
-            } else {
-                let doc = self.primary_docs[0].clone();
-                self.secondary_docs.push(doc);
-                self.active_secondary = self.secondary_docs.len() - 1;
-                self.focus_secondary = true;
+                let num = self.next_untitled_num;
+                self.next_untitled_num += 1;
+                self.panes[ni].docs.push(Document::new_untitled(id, num));
+            }
+            self.panes[ni].active = self.panes[ni]
+                .active
+                .min(self.panes[ni].docs.len() - 1);
+            if self.active_pane_id == pane_id {
+                self.active_pane_id = neighbor_id;
             }
         }
+        self.flush_backup_now();
+    }
+
+    /// Apply a split layout preset (Single, 2-H, 2-V, 3-Col, 1+2, 2+1, 2x2 Grid) without losing tabs.
+    pub fn apply_split_preset(&mut self, preset: SplitPreset) {
+        let target_n = preset.pane_count();
+
+        // Merge excess panes down to `target_n`
+        while self.panes.len() > target_n {
+            let last_id = self
+                .split_tree
+                .leaf_ids()
+                .last()
+                .copied()
+                .unwrap_or(self.panes.last().unwrap().id);
+            self.close_pane(last_id);
+        }
+
+        // Create additional panes if needed (populated with synchronized clones of the active doc)
+        while self.panes.len() < target_n {
+            let src_pi = self.active_pane_index();
+            let src_di = self.panes[src_pi]
+                .active
+                .min(self.panes[src_pi].docs.len().saturating_sub(1));
+            let cloned = self.clone_doc_linked(src_pi, src_di);
+            let new_id = self.next_pane_id;
+            self.next_pane_id += 1;
+            self.panes.push(EditorPane {
+                id: new_id,
+                docs: vec![cloned],
+                active: 0,
+            });
+        }
+
+        let ordered_ids: Vec<usize> = self.panes.iter().map(|p| p.id).collect();
+        self.split_tree = preset.build_tree(&ordered_ids);
+        if !self.split_tree.contains(self.active_pane_id) {
+            self.active_pane_id = self.split_tree.first_leaf();
+        }
+        if target_n > 1 {
+            self.show_markdown_preview = false;
+        }
+        self.flush_backup_now();
+    }
+
+    /// Flip the active pane's parent split direction (Left/Right <-> Top/Bottom).
+    pub fn flip_split_direction(&mut self) {
+        if self.split_tree.flip_parent_dir(self.active_pane_id) {
+            self.flush_backup_now();
+        }
+    }
+
+    /// Reset all split divider ratios back to 50/50.
+    pub fn reset_split_ratios(&mut self) {
+        self.split_tree.reset_ratios();
+        self.flush_backup_now();
+    }
+
+    /// Cycle keyboard focus to the next split pane.
+    pub fn focus_next_pane(&mut self) {
+        if self.panes.len() > 1 {
+            self.active_pane_id = self.split_tree.next_pane(self.active_pane_id);
+            self.pending_editor_focus = true;
+        }
+    }
+
+    /// Move or clone the active tab to the next pane (creating a Left/Right split if currently single).
+    pub fn move_to_other_view(&mut self, clone: bool) {
+        if self.panes.len() <= 1 {
+            self.split_active_pane(SplitDir::Horizontal, clone);
+            return;
+        }
+        let src_id = self.active_pane_id;
+        let dst_id = self.split_tree.next_pane(src_id);
+        let Some(src_pi) = self.pane_index(src_id) else {
+            return;
+        };
+        if self.panes[src_pi].docs.is_empty() {
+            return;
+        }
+        let doc_idx = self.panes[src_pi]
+            .active
+            .min(self.panes[src_pi].docs.len() - 1);
+
+        let moved_doc = if clone {
+            self.clone_doc_linked(src_pi, doc_idx)
+        } else {
+            self.panes[src_pi].docs.remove(doc_idx)
+        };
+
+        if let Some(dst_pi) = self.pane_index(dst_id) {
+            self.panes[dst_pi].docs.push(moved_doc);
+            self.panes[dst_pi].active = self.panes[dst_pi].docs.len() - 1;
+            self.active_pane_id = dst_id;
+        }
+
+        // Collapse source pane if moving its last tab left it empty
+        if !clone {
+            if let Some(pi) = self.pane_index(src_id) {
+                if self.panes[pi].docs.is_empty() && self.panes.len() > 1 {
+                    self.split_tree.remove_pane(src_id);
+                    self.panes.remove(pi);
+                } else if !self.panes[pi].docs.is_empty() {
+                    let len = self.panes[pi].docs.len();
+                    self.panes[pi].active = self.panes[pi].active.min(len - 1);
+                }
+            }
+        }
+        self.flush_backup_now();
     }
 
     pub fn sync_cloned_document(&mut self, source_id: u64, clone_group: Option<u64>, new_text: &str) {
         let Some(gid) = clone_group else {
             return;
         };
-        for doc in self.primary_docs.iter_mut().chain(self.secondary_docs.iter_mut()) {
+        for doc in self.all_docs_mut() {
             if doc.id != source_id && doc.clone_group == Some(gid) && doc.text != new_text {
                 doc.text = new_text.to_string();
                 doc.update_dirty();
@@ -1096,8 +1242,11 @@ impl VeloPadApp {
 
     pub fn build_session(&self) -> SessionFile {
         let mut tabs = Vec::new();
-        for (in_sec, list) in [(false, &self.primary_docs), (true, &self.secondary_docs)] {
-            for d in list {
+        let primary_id = self.panes.first().map(|p| p.id).unwrap_or(0);
+        let mut pane_actives = Vec::with_capacity(self.panes.len());
+        for pane in &self.panes {
+            pane_actives.push((pane.id, pane.active));
+            for d in &pane.docs {
                 let backup = if self.settings.auto_backup && (d.path.is_none() || d.is_dirty) {
                     Some(d.text.clone())
                 } else {
@@ -1116,23 +1265,31 @@ impl VeloPadApp {
                     bookmarks: d.bookmarks.iter().copied().collect(),
                     pinned: d.pinned,
                     read_only: d.read_only,
-                    in_secondary_view: in_sec,
+                    in_secondary_view: pane.id != primary_id,
+                    pane_id: pane.id,
                 });
             }
         }
+        let active_primary = self.panes.first().map(|p| p.active).unwrap_or(0);
+        let active_secondary = self.panes.get(1).map(|p| p.active).unwrap_or(0);
         SessionFile {
             tabs,
-            active_primary: self.active_primary,
-            active_secondary: self.active_secondary,
-            split_view: self.split_view,
+            active_primary,
+            active_secondary,
+            split_view: self.panes.len() > 1,
+            split_tree: Some(self.split_tree.clone()),
+            pane_actives,
+            active_pane_id: self.active_pane_id,
         }
     }
 
     pub fn apply_session(&mut self, session: SessionFile) {
-        self.primary_docs.clear();
-        self.secondary_docs.clear();
+        self.panes.clear();
         let bak_dir = backup_dir();
         let mut max_id = self.next_doc_id;
+        let has_tree = session.split_tree.is_some();
+        let mut pane_map: std::collections::BTreeMap<usize, Vec<Document>> =
+            std::collections::BTreeMap::new();
 
         for tab in session.tabs {
             let id = if tab.doc_id > 0 {
@@ -1173,16 +1330,97 @@ impl VeloPadApp {
             doc.pinned = tab.pinned;
             doc.read_only = tab.read_only;
 
-            if tab.in_secondary_view {
-                self.secondary_docs.push(doc);
+            let target_pane = if has_tree {
+                tab.pane_id
+            } else if tab.in_secondary_view {
+                1
             } else {
-                self.primary_docs.push(doc);
-            }
+                0
+            };
+            pane_map.entry(target_pane).or_default().push(doc);
         }
+
         self.next_doc_id = self.next_doc_id.max(max_id);
-        self.split_view = session.split_view && !self.secondary_docs.is_empty();
-        self.active_primary = session.active_primary.min(self.primary_docs.len().saturating_sub(1));
-        self.active_secondary = session.active_secondary.min(self.secondary_docs.len().saturating_sub(1));
+
+        if let Some(mut tree) = session.split_tree {
+            // Prune any leaves that ended up with zero documents
+            let leaves = tree.leaf_ids();
+            for lid in leaves {
+                let has_docs = pane_map.get(&lid).map(|v| !v.is_empty()).unwrap_or(false);
+                if !has_docs && tree.leaf_count() > 1 {
+                    tree.remove_pane(lid);
+                }
+            }
+            let valid_leaves = tree.leaf_ids();
+            let mut max_pid = 0usize;
+            for lid in &valid_leaves {
+                max_pid = max_pid.max(*lid);
+                let docs = pane_map.remove(lid).unwrap_or_default();
+                let saved_act = session
+                    .pane_actives
+                    .iter()
+                    .find(|(pid, _)| pid == lid)
+                    .map(|(_, a)| *a)
+                    .unwrap_or(0);
+                let active = saved_act.min(docs.len().saturating_sub(1));
+                self.panes.push(EditorPane {
+                    id: *lid,
+                    docs,
+                    active,
+                });
+            }
+            // Append any orphan tabs into pane 0
+            if let Some(first) = self.panes.first_mut() {
+                for (_, mut extra) in pane_map {
+                    first.docs.append(&mut extra);
+                }
+            }
+            self.split_tree = tree;
+            self.next_pane_id = max_pid + 1;
+            self.active_pane_id = if self.split_tree.contains(session.active_pane_id) {
+                session.active_pane_id
+            } else {
+                self.split_tree.first_leaf()
+            };
+        } else {
+            // Legacy 2-pane session migration
+            let pri = pane_map.remove(&0).unwrap_or_default();
+            let sec = pane_map.remove(&1).unwrap_or_default();
+            let act_p = session.active_primary.min(pri.len().saturating_sub(1));
+            self.panes.push(EditorPane {
+                id: 0,
+                docs: pri,
+                active: act_p,
+            });
+            if session.split_view && !sec.is_empty() {
+                let act_s = session.active_secondary.min(sec.len().saturating_sub(1));
+                self.panes.push(EditorPane {
+                    id: 1,
+                    docs: sec,
+                    active: act_s,
+                });
+                self.split_tree = SplitPreset::TwoHorizontal.build_tree(&[0, 1]);
+                self.next_pane_id = 2;
+            } else {
+                if !sec.is_empty() {
+                    self.panes[0].docs.extend(sec);
+                }
+                self.split_tree = SplitNode::Leaf(0);
+                self.next_pane_id = 1;
+            }
+            self.active_pane_id = 0;
+        }
+
+        if self.panes.is_empty() {
+            self.panes.push(EditorPane {
+                id: 0,
+                docs: Vec::new(),
+                active: 0,
+            });
+            self.split_tree = SplitNode::Leaf(0);
+            self.active_pane_id = 0;
+            self.next_pane_id = 1;
+        }
     }
 
     // ---- Clipboard ----
@@ -1360,7 +1598,7 @@ impl VeloPadApp {
         let q = self.search_query.clone();
         let mut total = 0usize;
         let mut docs_touched = 0usize;
-        for doc in self.primary_docs.iter_mut().chain(self.secondary_docs.iter_mut()) {
+        for doc in self.all_docs_mut() {
             if doc.read_only {
                 continue;
             }
@@ -1397,7 +1635,7 @@ impl VeloPadApp {
 
     pub fn action_find_all_open(&mut self) {
         let mut all = Vec::new();
-        for doc in self.primary_docs.iter().chain(self.secondary_docs.iter()) {
+        for doc in self.panes.iter().flat_map(|p| p.docs.iter()) {
             match collect_hits_in_text(&doc.text, Some(doc.id), doc.path.clone(), &doc.title, &self.search_query) {
                 Ok(mut hits) => all.append(&mut hits),
                 Err(e) => {
@@ -1603,12 +1841,8 @@ impl VeloPadApp {
 
     pub fn jump_to_search_hit(&mut self, hit: &SearchHit) {
         if let Some(id) = hit.doc_id {
-            if let Some(i) = self.primary_docs.iter().position(|d| d.id == id) {
-                self.active_primary = i;
-                self.focus_secondary = false;
-            } else if let Some(i) = self.secondary_docs.iter().position(|d| d.id == id) {
-                self.active_secondary = i;
-                self.focus_secondary = true;
+            if let Some((pane_id, idx)) = self.find_doc_loc(id) {
+                self.focus_doc(pane_id, idx);
             }
         } else if let Some(ref p) = hit.path {
             self.open_file_path(p);
@@ -1786,11 +2020,7 @@ impl VeloPadApp {
         };
         let recording = self.macro_engine.recording && {
             let d = self.active_doc();
-            let id = egui::Id::new(if self.focus_secondary {
-                format!("code_edit_sec_{}", d.id)
-            } else {
-                format!("code_edit_pri_{}", d.id)
-            });
+            let id = egui::Id::new(format!("code_edit_p{}_{}", self.active_pane_id, d.id));
             ctx.memory(|m| m.has_focus(id))
         };
 
@@ -1904,24 +2134,23 @@ impl VeloPadApp {
             SaveAll => self.save_all(),
             Print => self.print_active(),
             CloseTab => {
-                let sec = self.focus_secondary;
-                let idx = if sec { self.active_secondary } else { self.active_primary };
-                self.close_tab(sec, idx);
+                let pi = self.active_pane_index();
+                let pane_id = self.panes[pi].id;
+                let idx = self.panes[pi].active;
+                self.close_tab(pane_id, idx);
             }
             NextTab => {
-                if self.focus_secondary && !self.secondary_docs.is_empty() {
-                    self.active_secondary = (self.active_secondary + 1) % self.secondary_docs.len();
-                } else if !self.primary_docs.is_empty() {
-                    self.active_primary = (self.active_primary + 1) % self.primary_docs.len();
+                let pi = self.active_pane_index();
+                let len = self.panes[pi].docs.len();
+                if len > 0 {
+                    self.panes[pi].active = (self.panes[pi].active + 1) % len;
                 }
             }
             PrevTab => {
-                if self.focus_secondary && !self.secondary_docs.is_empty() {
-                    let len = self.secondary_docs.len();
-                    self.active_secondary = (self.active_secondary + len - 1) % len;
-                } else if !self.primary_docs.is_empty() {
-                    let len = self.primary_docs.len();
-                    self.active_primary = (self.active_primary + len - 1) % len;
+                let pi = self.active_pane_index();
+                let len = self.panes[pi].docs.len();
+                if len > 0 {
+                    self.panes[pi].active = (self.panes[pi].active + len - 1) % len;
                 }
             }
             Undo => {
@@ -1983,13 +2212,12 @@ impl VeloPadApp {
             }
             MatchingBrace => {
                 if self.show_wysiwyg {
-                    let is_sec = self.focus_secondary && !self.secondary_docs.is_empty();
+                    let pi = self.active_pane_index();
+                    let di = self.panes[pi]
+                        .active
+                        .min(self.panes[pi].docs.len().saturating_sub(1));
                     let (doc_id, clone_group, new_text) = {
-                        let doc = if is_sec {
-                            &mut self.secondary_docs[self.active_secondary]
-                        } else {
-                            &mut self.primary_docs[self.active_primary]
-                        };
+                        let doc = &mut self.panes[pi].docs[di];
                         self.wysiwyg.trigger_bold(doc);
                         (doc.id, doc.clone_group, doc.text.clone())
                     };
@@ -2014,12 +2242,10 @@ impl VeloPadApp {
             ZoomOut => self.settings.font_size = (self.settings.font_size - 1.0).max(8.0),
             ZoomReset => self.settings.font_size = 13.5,
             SplitView => {
-                if self.split_view {
-                    self.split_view = false;
-                    self.focus_secondary = false;
-                } else {
-                    self.move_to_other_view(true);
-                }
+                self.split_active_pane(SplitDir::Horizontal, true);
+            }
+            SplitDown => {
+                self.split_active_pane(SplitDir::Vertical, true);
             }
             MarkdownPreview => {
                 self.show_markdown_preview = !self.show_markdown_preview;
@@ -2097,13 +2323,11 @@ impl VeloPadApp {
                             ui.close_menu();
                         }
                         if ui.button(t.file_reload).clicked() {
-                            let res = if self.focus_secondary && !self.secondary_docs.is_empty() {
-                                let i = self.active_secondary.min(self.secondary_docs.len() - 1);
-                                self.secondary_docs[i].reload_from_disk(&self.syntax)
-                            } else {
-                                let i = self.active_primary.min(self.primary_docs.len() - 1);
-                                self.primary_docs[i].reload_from_disk(&self.syntax)
-                            };
+                            let pi = self.active_pane_index();
+                            let i = self.panes[pi]
+                                .active
+                                .min(self.panes[pi].docs.len().saturating_sub(1));
+                            let res = self.panes[pi].docs[i].reload_from_disk(&self.syntax);
                             self.status_message = match res {
                                 Ok(()) => "Reloaded from disk.".to_string(),
                                 Err(e) => e,
@@ -2130,9 +2354,10 @@ impl VeloPadApp {
                         if ui.button(t.file_trash).clicked() {
                             if let Some(p) = self.active_doc().path.clone() {
                                 if macos_bridge::trash_file(&p) {
-                                    let sec = self.focus_secondary;
-                                    let idx = if sec { self.active_secondary } else { self.active_primary };
-                                    self.close_tab(sec, idx);
+                                    let pi = self.active_pane_index();
+                                    let pid = self.panes[pi].id;
+                                    let idx = self.panes[pi].active;
+                                    self.close_tab(pid, idx);
                                     self.status_message = format!("Moved to Trash: {}", p.display());
                                 }
                             }
@@ -2140,9 +2365,10 @@ impl VeloPadApp {
                         }
                         ui.separator();
                         if ui.button(t.file_close).clicked() {
-                            let sec = self.focus_secondary;
-                            let idx = if sec { self.active_secondary } else { self.active_primary };
-                            self.close_tab(sec, idx);
+                            let pi = self.active_pane_index();
+                            let pid = self.panes[pi].id;
+                            let idx = self.panes[pi].active;
+                            self.close_tab(pid, idx);
                             ui.close_menu();
                         }
                         if ui.button(t.file_close_all).clicked() {
@@ -2657,6 +2883,72 @@ impl VeloPadApp {
                             }
                         });
                         ui.menu_button(t.view_split_menu, |ui| {
+                            if ui.button(format!("{}  (⌘\\)", self.tx("Split Right (Left / Right)"))).clicked() {
+                                self.split_active_pane(SplitDir::Horizontal, true);
+                                ui.close_menu();
+                            }
+                            if ui.button(format!("{}  (⇧⌘\\)", self.tx("Split Down (Top / Bottom)"))).clicked() {
+                                self.split_active_pane(SplitDir::Vertical, true);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            ui.menu_button(self.tx("Split Layout Presets"), |ui| {
+                                if ui.button(self.tx("Single View (1)")).clicked() {
+                                    self.apply_split_preset(SplitPreset::Single);
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button(self.tx("Left / Right (2)")).clicked() {
+                                    self.apply_split_preset(SplitPreset::TwoHorizontal);
+                                    ui.close_menu();
+                                }
+                                if ui.button(self.tx("Top / Bottom (2)")).clicked() {
+                                    self.apply_split_preset(SplitPreset::TwoVertical);
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button(self.tx("3 Columns (3)")).clicked() {
+                                    self.apply_split_preset(SplitPreset::ThreeColumns);
+                                    ui.close_menu();
+                                }
+                                if ui.button(self.tx("Left 1 + Right 2 (3)")).clicked() {
+                                    self.apply_split_preset(SplitPreset::LeftOneRightTwo);
+                                    ui.close_menu();
+                                }
+                                if ui.button(self.tx("Top 1 + Bottom 2 (3)")).clicked() {
+                                    self.apply_split_preset(SplitPreset::TopOneBottomTwo);
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button(self.tx("2x2 Grid (4)")).clicked() {
+                                    self.apply_split_preset(SplitPreset::Grid2x2);
+                                    ui.close_menu();
+                                }
+                            });
+                            if self.is_split() {
+                                if ui.button(self.tx("Flip Split Direction (H <-> V)")).clicked() {
+                                    self.flip_split_direction();
+                                    ui.close_menu();
+                                }
+                                if ui.button(self.tx("Reset Split Sizes")).clicked() {
+                                    self.reset_split_ratios();
+                                    ui.close_menu();
+                                }
+                                if ui.button(self.tx("Focus Next Pane")).clicked() {
+                                    self.focus_next_pane();
+                                    ui.close_menu();
+                                }
+                                if ui.button(self.tx("Close Active Pane")).clicked() {
+                                    let pid = self.active_pane_id;
+                                    self.close_pane(pid);
+                                    ui.close_menu();
+                                }
+                                if ui.button(self.tx("Unsplit All (Merge into 1)")).clicked() {
+                                    self.apply_split_preset(SplitPreset::Single);
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
                             if ui.button(t.view_move_other).clicked() {
                                 self.move_to_other_view(false);
                                 ui.close_menu();
@@ -3149,14 +3441,88 @@ impl VeloPadApp {
                     }
                     toolbar_sep(ui, border);
 
-                    if toolbar_icon_btn(ui, IconKind::SplitView, self.split_view, accent, fg, tr.view_split_menu).clicked() {
-                        if self.split_view {
-                            self.split_view = false;
-                            self.focus_secondary = false;
-                        } else {
-                            self.move_to_other_view(true);
-                        }
+                    if toolbar_icon_btn(
+                        ui,
+                        IconKind::SplitView,
+                        self.is_split(),
+                        accent,
+                        fg,
+                        self.tx("Split Right (Left / Right)"),
+                    )
+                    .clicked()
+                    {
+                        self.split_active_pane(SplitDir::Horizontal, true);
                     }
+                    if toolbar_icon_btn(
+                        ui,
+                        IconKind::SplitVertical,
+                        self.is_split(),
+                        accent,
+                        fg,
+                        self.tx("Split Down (Top / Bottom)"),
+                    )
+                    .clicked()
+                    {
+                        self.split_active_pane(SplitDir::Vertical, true);
+                    }
+                    ui.menu_button(
+                        RichText::new(if self.is_split() {
+                            format!("{}▾", self.panes.len())
+                        } else {
+                            "⊞▾".to_string()
+                        })
+                        .size(11.5)
+                        .color(if self.is_split() { accent } else { fg }),
+                        |ui| {
+                            if ui.button(self.tx("Single View (1)")).clicked() {
+                                self.apply_split_preset(SplitPreset::Single);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button(self.tx("Left / Right (2)")).clicked() {
+                                self.apply_split_preset(SplitPreset::TwoHorizontal);
+                                ui.close_menu();
+                            }
+                            if ui.button(self.tx("Top / Bottom (2)")).clicked() {
+                                self.apply_split_preset(SplitPreset::TwoVertical);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button(self.tx("3 Columns (3)")).clicked() {
+                                self.apply_split_preset(SplitPreset::ThreeColumns);
+                                ui.close_menu();
+                            }
+                            if ui.button(self.tx("Left 1 + Right 2 (3)")).clicked() {
+                                self.apply_split_preset(SplitPreset::LeftOneRightTwo);
+                                ui.close_menu();
+                            }
+                            if ui.button(self.tx("Top 1 + Bottom 2 (3)")).clicked() {
+                                self.apply_split_preset(SplitPreset::TopOneBottomTwo);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button(self.tx("2x2 Grid (4)")).clicked() {
+                                self.apply_split_preset(SplitPreset::Grid2x2);
+                                ui.close_menu();
+                            }
+                            if self.is_split() {
+                                ui.separator();
+                                if ui.button(self.tx("Flip Split Direction (H <-> V)")).clicked() {
+                                    self.flip_split_direction();
+                                    ui.close_menu();
+                                }
+                                if ui.button(self.tx("Reset Split Sizes")).clicked() {
+                                    self.reset_split_ratios();
+                                    ui.close_menu();
+                                }
+                                if ui.button(self.tx("Close Active Pane")).clicked() {
+                                    let pid = self.active_pane_id;
+                                    self.close_pane(pid);
+                                    ui.close_menu();
+                                }
+                            }
+                        },
+                    );
                     if toolbar_icon_btn(ui, IconKind::CompareDiff, self.show_compare_window, accent, fg, tr.tools_compare).clicked() {
                         self.show_compare_window = !self.show_compare_window;
                     }
@@ -3384,10 +3750,14 @@ impl VeloPadApp {
 
     // ---- Seamless Tab Bar + Full-Height Editor View Pane ----
 
-    fn render_view_pane(&mut self, ui: &mut egui::Ui, is_secondary: bool) {
+    fn render_view_pane(&mut self, ui: &mut egui::Ui, pane_id: usize) {
+        let Some(pane_pos) = self.pane_index(pane_id) else {
+            return;
+        };
         let theme = self.active_theme().clone();
         let border = theme.border_color.to_color32();
         let accent = theme.tab_accent.to_color32();
+        let is_split_now = self.is_split();
 
         // 1. Custom-Painted Connected Tab Bar (Zero double-blue pills!)
         let ui_lang = self.ui_lang();
@@ -3408,20 +3778,17 @@ impl VeloPadApp {
             })
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                let docs = if is_secondary {
-                    &self.secondary_docs
-                } else {
-                    &self.primary_docs
-                };
-                let active_idx = if is_secondary {
-                    self.active_secondary
-                } else {
-                    self.active_primary
-                };
-                let is_focused_view = self.focus_secondary == is_secondary;
+                let docs = &self.panes[pane_pos].docs;
+                let active_idx = self.panes[pane_pos].active;
+                let is_focused_view = self.active_pane_id == pane_id;
+
+                ui.horizontal(|ui| {
+                    let controls_w = if is_split_now { 76.0 } else { 52.0 };
+                    let tabs_max_w = (ui.available_width() - controls_w).max(60.0);
 
                 ScrollArea::horizontal()
-                    .id_salt(if is_secondary { "tabs_sec" } else { "tabs_pri" })
+                    .id_salt(("tabs_pane", pane_id))
+                    .max_width(tabs_max_w)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
@@ -3440,14 +3807,14 @@ impl VeloPadApp {
 
                                 let (rect, resp) = ui.allocate_exact_size(vec2(tab_w, tab_h), Sense::click_and_drag());
                                 if resp.drag_started() {
-                                    next_drag = Some((is_secondary, i));
+                                    next_drag = Some((pane_id, i));
                                 }
-                                if let Some((drag_sec, drag_idx)) = active_drag {
-                                    if drag_sec == is_secondary && drag_idx != i {
+                                if let Some((drag_pane, drag_idx)) = active_drag {
+                                    if drag_pane == pane_id && drag_idx != i {
                                         if let Some(hp) = ui.ctx().pointer_hover_pos() {
                                             if rect.contains(hp) && ui.ctx().input(|inp| inp.pointer.primary_down()) {
                                                 reorder_swap = Some((drag_idx, i));
-                                                next_drag = Some((is_secondary, i));
+                                                next_drag = Some((pane_id, i));
                                             }
                                         }
                                     }
@@ -3599,6 +3966,14 @@ impl VeloPadApp {
                                         ctx_action = Some((i, "pin"));
                                         ui.close_menu();
                                     }
+                                    if ui.button(crate::i18n::tx(ui_lang, "Split Right (Left / Right)")).clicked() {
+                                        ctx_action = Some((i, "split_right"));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button(crate::i18n::tx(ui_lang, "Split Down (Top / Bottom)")).clicked() {
+                                        ctx_action = Some((i, "split_down"));
+                                        ui.close_menu();
+                                    }
                                     if ui.button(crate::i18n::tx(ui_lang, "Move to Other View")).clicked() {
                                         ctx_action = Some((i, "move_view"));
                                         ui.close_menu();
@@ -3645,6 +4020,84 @@ impl VeloPadApp {
                             }
                         });
                     });
+
+                    // Per-pane quick split controls (Split Right, Split Down, Close Pane)
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let muted_col = theme.text_muted.to_color32();
+                        if is_split_now {
+                            let (cr, cresp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                            if cresp.hovered() {
+                                ui.painter().rect_filled(
+                                    cr,
+                                    4.0,
+                                    Color32::from_rgba_unmultiplied(220, 80, 80, 48),
+                                );
+                            }
+                            paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(cr.center(), vec2(10.0, 10.0)),
+                                IconKind::CloseSmall,
+                                if cresp.hovered() {
+                                    Color32::from_rgb(235, 95, 95)
+                                } else {
+                                    muted_col
+                                },
+                                accent,
+                            );
+                            if cresp
+                                .on_hover_text(crate::i18n::tx(ui_lang, "Close Pane"))
+                                .clicked()
+                            {
+                                ctx_action = Some((0, "close_pane"));
+                            }
+                        }
+
+                        let (dr, dresp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                        if dresp.hovered() {
+                            ui.painter().rect_filled(
+                                dr,
+                                4.0,
+                                theme.editor_fg.to_color32_alpha(24),
+                            );
+                        }
+                        paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(dr.center(), vec2(12.0, 12.0)),
+                            IconKind::SplitVertical,
+                            if dresp.hovered() { accent } else { muted_col },
+                            accent,
+                        );
+                        if dresp
+                            .on_hover_text(crate::i18n::tx(ui_lang, "Split Down (Top / Bottom)"))
+                            .clicked()
+                        {
+                            ctx_action = Some((0, "split_down_pane"));
+                        }
+
+                        let (rr, rresp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                        if rresp.hovered() {
+                            ui.painter().rect_filled(
+                                rr,
+                                4.0,
+                                theme.editor_fg.to_color32_alpha(24),
+                            );
+                        }
+                        paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(rr.center(), vec2(12.0, 12.0)),
+                            IconKind::SplitView,
+                            if rresp.hovered() { accent } else { muted_col },
+                            accent,
+                        );
+                        if rresp
+                            .on_hover_text(crate::i18n::tx(ui_lang, "Split Right (Left / Right)"))
+                            .clicked()
+                        {
+                            ctx_action = Some((0, "split_right_pane"));
+                        }
+                    });
+                });
             });
 
         self.tab_drag = if ui.ctx().input(|i| i.pointer.primary_down()) {
@@ -3653,107 +4106,87 @@ impl VeloPadApp {
             None
         };
         if let Some((from, to)) = reorder_swap {
-            let list = if is_secondary {
-                &mut self.secondary_docs
-            } else {
-                &mut self.primary_docs
-            };
-            if from < list.len() && to < list.len() {
-                let item = list.remove(from);
-                list.insert(to, item);
-                let active_slot = if is_secondary {
-                    &mut self.active_secondary
-                } else {
-                    &mut self.active_primary
-                };
-                if *active_slot == from {
-                    *active_slot = to;
-                } else if from < *active_slot && *active_slot <= to {
-                    *active_slot -= 1;
-                } else if to <= *active_slot && *active_slot < from {
-                    *active_slot += 1;
+            if let Some(pane) = self.pane_by_id_mut(pane_id) {
+                if from < pane.docs.len() && to < pane.docs.len() {
+                    let item = pane.docs.remove(from);
+                    pane.docs.insert(to, item);
+                    if pane.active == from {
+                        pane.active = to;
+                    } else if from < pane.active && pane.active <= to {
+                        pane.active -= 1;
+                    } else if to <= pane.active && pane.active < from {
+                        pane.active += 1;
+                    }
                 }
             }
         }
         if let Some(i) = clicked_tab {
-            self.focus_secondary = is_secondary;
-            if is_secondary {
-                self.active_secondary = i;
-            } else {
-                self.active_primary = i;
-            }
+            self.focus_doc(pane_id, i);
         }
         if let Some(i) = close_tab_idx {
-            self.close_tab(is_secondary, i);
+            self.close_tab(pane_id, i);
             return;
         }
         if let Some((i, act)) = ctx_action {
             match act {
                 "new_tab" => {
-                    self.focus_secondary = is_secondary;
+                    self.active_pane_id = pane_id;
                     self.new_tab();
                 }
-                "close" => self.close_tab(is_secondary, i),
+                "close" => self.close_tab(pane_id, i),
                 "close_others" => {
-                    self.focus_secondary = is_secondary;
-                    if is_secondary {
-                        self.active_secondary = i;
-                    } else {
-                        self.active_primary = i;
-                    }
+                    self.focus_doc(pane_id, i);
                     self.close_all(true, false);
                 }
-                "close_right" => self.close_tabs_side(is_secondary, i, true),
-                "close_left" => self.close_tabs_side(is_secondary, i, false),
+                "close_right" => self.close_tabs_side(pane_id, i, true),
+                "close_left" => self.close_tabs_side(pane_id, i, false),
                 "pin" => {
-                    let docs = if is_secondary {
-                        &mut self.secondary_docs
-                    } else {
-                        &mut self.primary_docs
-                    };
-                    if let Some(d) = docs.get_mut(i) {
-                        d.pinned = !d.pinned;
+                    if let Some(pane) = self.pane_by_id_mut(pane_id) {
+                        if let Some(d) = pane.docs.get_mut(i) {
+                            d.pinned = !d.pinned;
+                        }
                     }
                 }
+                "split_right" => {
+                    self.focus_doc(pane_id, i);
+                    self.split_pane(pane_id, SplitDir::Horizontal, true);
+                }
+                "split_down" => {
+                    self.focus_doc(pane_id, i);
+                    self.split_pane(pane_id, SplitDir::Vertical, true);
+                }
+                "split_right_pane" => {
+                    self.split_pane(pane_id, SplitDir::Horizontal, true);
+                }
+                "split_down_pane" => {
+                    self.split_pane(pane_id, SplitDir::Vertical, true);
+                }
+                "close_pane" => {
+                    self.close_pane(pane_id);
+                }
                 "move_view" => {
-                    self.focus_secondary = is_secondary;
-                    if is_secondary {
-                        self.active_secondary = i;
-                    } else {
-                        self.active_primary = i;
-                    }
+                    self.focus_doc(pane_id, i);
                     self.move_to_other_view(false);
                 }
                 "clone_view" => {
-                    self.focus_secondary = is_secondary;
-                    if is_secondary {
-                        self.active_secondary = i;
-                    } else {
-                        self.active_primary = i;
-                    }
+                    self.focus_doc(pane_id, i);
                     self.move_to_other_view(true);
                 }
                 "finder" => {
-                    let docs = if is_secondary {
-                        &self.secondary_docs
-                    } else {
-                        &self.primary_docs
-                    };
-                    if let Some(p) = docs.get(i).and_then(|d| d.path.as_ref()) {
+                    if let Some(p) = self
+                        .pane_by_id(pane_id)
+                        .and_then(|pane| pane.docs.get(i))
+                        .and_then(|d| d.path.as_ref())
+                    {
                         macos_bridge::reveal_in_finder(p);
                     }
                 }
                 "copy_path" => {
-                    let p_opt = {
-                        let docs = if is_secondary {
-                            &self.secondary_docs
-                        } else {
-                            &self.primary_docs
-                        };
-                        docs.get(i)
-                            .and_then(|d| d.path.as_ref())
-                            .map(|p| p.display().to_string())
-                    };
+                    let p_opt = self
+                        .pane_by_id(pane_id)
+                        .and_then(|pane| pane.docs.get(i))
+                        .and_then(|d| d.path.as_ref())
+                        .map(|p| p.display().to_string());
                     if let Some(ps) = p_opt {
                         self.copy_to_clipboard(&ps);
                     }
@@ -3764,32 +4197,23 @@ impl VeloPadApp {
         }
 
         // 2. Full-Height Seamless Editor Canvas + Flush Gutter
-        let docs_len = if is_secondary {
-            self.secondary_docs.len()
-        } else {
-            self.primary_docs.len()
+        let Some(pane_pos) = self.pane_index(pane_id) else {
+            return;
         };
+        let docs_len = self.panes[pane_pos].docs.len();
         if docs_len == 0 {
             return;
         }
-        let doc_idx = if is_secondary {
-            self.active_secondary.min(docs_len - 1)
-        } else {
-            self.active_primary.min(docs_len - 1)
-        };
+        let doc_idx = self.panes[pane_pos].active.min(docs_len - 1);
 
-        let is_large = if is_secondary {
-            self.secondary_docs[doc_idx].is_large_file()
-        } else {
-            self.primary_docs[doc_idx].is_large_file()
-        };
-        if self.show_wysiwyg && !is_secondary && !is_large {
+        let is_large = self.panes[pane_pos].docs[doc_idx].is_large_file();
+        if self.show_wysiwyg && pane_id == self.active_pane_id && !is_large {
             let ui_lang = self.ui_lang();
-            let doc_id = self.primary_docs[doc_idx].id;
-            let doc_title = self.primary_docs[doc_idx].title.clone();
+            let doc_id = self.panes[pane_pos].docs[doc_idx].id;
+            let doc_title = self.panes[pane_pos].docs[doc_idx].title.clone();
             let act = render_wysiwyg_editor(
                 ui,
-                &mut self.primary_docs[doc_idx],
+                &mut self.panes[pane_pos].docs[doc_idx],
                 &mut self.wysiwyg,
                 &theme,
                 &self.syntax,
@@ -3799,8 +4223,8 @@ impl VeloPadApp {
             if act.modified {
                 self.backup_dirty = true;
                 self.last_edit_at = Some(Instant::now());
-                let clone_group = self.primary_docs[doc_idx].clone_group;
-                let new_text = self.primary_docs[doc_idx].text.clone();
+                let clone_group = self.panes[pane_pos].docs[doc_idx].clone_group;
+                let new_text = self.panes[pane_pos].docs[doc_idx].text.clone();
                 self.sync_cloned_document(doc_id, clone_group, &new_text);
             }
             if act.switch_to_source {
@@ -3808,7 +4232,7 @@ impl VeloPadApp {
                 self.pending_editor_focus = true;
             }
             if act.export_html {
-                let src_text = self.primary_docs[doc_idx].text.clone();
+                let src_text = self.panes[pane_pos].docs[doc_idx].text.clone();
                 let html = export_markdown_mermaid_html(&src_text, &doc_title, &theme);
                 if let Some(p) = rfd::FileDialog::new()
                     .set_file_name(format!("{}.preview.html", doc_title))
@@ -3822,7 +4246,7 @@ impl VeloPadApp {
             return;
         }
         if is_large {
-            self.render_large_file_pane(ui, is_secondary, doc_idx, &theme, border, accent);
+            self.render_large_file_pane(ui, pane_id, doc_idx, &theme, border, accent);
             return;
         }
 
@@ -3840,7 +4264,7 @@ impl VeloPadApp {
         let use_spaces = self.settings.replace_tab_by_space;
         let auto_indent = self.settings.auto_indent;
         let auto_close = self.settings.auto_close_brackets;
-        let sync_scroll = self.settings.sync_vertical_scroll && self.split_view;
+        let sync_scroll = self.settings.sync_vertical_scroll && self.is_split();
 
         let (
             doc_id,
@@ -3857,11 +4281,7 @@ impl VeloPadApp {
             pending_scroll_line,
             max_line_chars,
         ) = {
-            let doc = if is_secondary {
-                &self.secondary_docs[doc_idx]
-            } else {
-                &self.primary_docs[doc_idx]
-            };
+            let doc = &self.panes[pane_pos].docs[doc_idx];
             let max_c = doc
                 .text
                 .split('\n')
@@ -3934,17 +4354,13 @@ impl VeloPadApp {
         };
 
         // Handle Tab / Shift+Tab / Auto-Indent Enter BEFORE TextEdit consumes them when focused
-        let edit_id = egui::Id::new(if is_secondary {
-            format!("code_edit_sec_{}", doc_id)
-        } else {
-            format!("code_edit_pri_{}", doc_id)
-        });
+        let edit_id = egui::Id::new(format!("code_edit_p{}_{}", pane_id, doc_id));
 
         let editor_has_focus = ui.ctx().memory(|m| m.has_focus(edit_id));
 
         // Restore keyboard focus to the editor after a toolbar/menu action such as
         // starting a macro recording, so the user's typing immediately appears.
-        if self.pending_editor_focus && is_secondary == self.focus_secondary {
+        if self.pending_editor_focus && pane_id == self.active_pane_id {
             ui.ctx().memory_mut(|m| m.request_focus(edit_id));
             self.pending_editor_focus = false;
         }
@@ -3964,11 +4380,7 @@ impl VeloPadApp {
                 }
             });
             if let Some(delta) = page_delta {
-                let doc = if is_secondary {
-                    &mut self.secondary_docs[doc_idx]
-                } else {
-                    &mut self.primary_docs[doc_idx]
-                };
+                let doc = &mut self.panes[pane_pos].docs[doc_idx];
                 doc.move_cursor_vertical(delta);
             }
         }
@@ -4027,22 +4439,14 @@ impl VeloPadApp {
                 if has_prior_text_or_ime {
                     deferred_tab = Some(shift);
                 } else {
-                    let doc = if is_secondary {
-                        &mut self.secondary_docs[doc_idx]
-                    } else {
-                        &mut self.primary_docs[doc_idx]
-                    };
+                    let doc = &mut self.panes[pane_pos].docs[doc_idx];
                     doc.handle_tab_key(shift, tab_width, use_spaces);
                 }
             } else if did_enter {
                 if has_prior_text_or_ime {
                     deferred_enter = true;
                 } else {
-                    let doc = if is_secondary {
-                        &mut self.secondary_docs[doc_idx]
-                    } else {
-                        &mut self.primary_docs[doc_idx]
-                    };
+                    let doc = &mut self.panes[pane_pos].docs[doc_idx];
                     doc.handle_enter_auto_indent(tab_width, use_spaces);
                 }
             } else if let Some(ch) = auto_close_candidate {
@@ -4059,14 +4463,7 @@ impl VeloPadApp {
                     });
                     deferred_auto_close = Some(ch);
                 } else {
-                    let consumed = {
-                        let doc = if is_secondary {
-                            &mut self.secondary_docs[doc_idx]
-                        } else {
-                            &mut self.primary_docs[doc_idx]
-                        };
-                        doc.handle_auto_close_char(ch)
-                    };
+                    let consumed = self.panes[pane_pos].docs[doc_idx].handle_auto_close_char(ch);
                     if consumed {
                         ui.ctx().input_mut(|i| {
                             let s = ch.to_string();
@@ -4104,11 +4501,7 @@ impl VeloPadApp {
         }
 
         let mut scroll_area = ScrollArea::both()
-            .id_salt(if is_secondary {
-                format!("editor_scroll_sec_{}", doc_id)
-            } else {
-                format!("editor_scroll_pri_{}", doc_id)
-            })
+            .id_salt(format!("editor_scroll_p{}_{}", pane_id, doc_id))
             .auto_shrink([false, false]);
 
         let mut toggle_bookmark_line: Option<usize> = None;
@@ -4116,16 +4509,8 @@ impl VeloPadApp {
         let mut edited_text_for_clone: Option<String> = None;
         let mut editor_ctx_cmd: Option<&'static str> = None;
         let ctx_tr = self.t();
-        let has_file_path = if is_secondary {
-            self.secondary_docs[doc_idx].path.is_some()
-        } else {
-            self.primary_docs[doc_idx].path.is_some()
-        };
-        let sel_preview = if is_secondary {
-            self.secondary_docs[doc_idx].selected_text()
-        } else {
-            self.primary_docs[doc_idx].selected_text()
-        };
+        let has_file_path = self.panes[pane_pos].docs[doc_idx].path.is_some();
+        let sel_preview = self.panes[pane_pos].docs[doc_idx].selected_text();
         let sel_is_url = sel_preview
             .as_deref()
             .map(|s| {
@@ -4144,11 +4529,7 @@ impl VeloPadApp {
 
         // Precompute visual row offsets (exact alignment even when Word Wrap is ON) & per-line indents
         let (visual_row_starts, total_visual_rows, line_indents): (Vec<usize>, usize, Vec<usize>) = {
-            let doc = if is_secondary {
-                &self.secondary_docs[doc_idx]
-            } else {
-                &self.primary_docs[doc_idx]
-            };
+            let doc = &self.panes[pane_pos].docs[doc_idx];
             let cols_per_row = (editor_desired_w / char_w.max(1.0)).floor().max(12.0) as usize;
             let mut starts = Vec::with_capacity(line_count);
             let mut indents = Vec::with_capacity(if show_indent_guide { line_count } else { 0 });
@@ -4195,11 +4576,7 @@ impl VeloPadApp {
             .collect();
 
         let latest_pending_scroll = {
-            let doc = if is_secondary {
-                &mut self.secondary_docs[doc_idx]
-            } else {
-                &mut self.primary_docs[doc_idx]
-            };
+            let doc = &mut self.panes[pane_pos].docs[doc_idx];
             doc.pending_scroll_line.take().or(pending_scroll_line)
         };
         if let Some(target_ln) = latest_pending_scroll {
@@ -4287,11 +4664,7 @@ impl VeloPadApp {
 
                 let syntax = &self.syntax;
                 let syn_theme = &self.cached_syn_theme;
-                let doc = if is_secondary {
-                    &mut self.secondary_docs[doc_idx]
-                } else {
-                    &mut self.primary_docs[doc_idx]
-                };
+                let doc = &mut self.panes[pane_pos].docs[doc_idx];
 
                 // Apply pending programmatic cursor/selection jump into egui's TextEditState BEFORE rendering!
                 if doc.pending_cursor_sync {
@@ -4423,7 +4796,7 @@ impl VeloPadApp {
                 }
 
                 if output.response.has_focus() || output.response.clicked() || output.response.secondary_clicked() {
-                    self.focus_secondary = is_secondary;
+                    self.active_pane_id = pane_id;
                 }
 
                 // Authentic Notepad++ Right-Click Context Menu!
@@ -4815,21 +5188,13 @@ impl VeloPadApp {
         }
 
         if let Some(ln0) = toggle_bookmark_line {
-            let doc = if is_secondary {
-                &mut self.secondary_docs[doc_idx]
-            } else {
-                &mut self.primary_docs[doc_idx]
-            };
+            let doc = &mut self.panes[pane_pos].docs[doc_idx];
             if !doc.bookmarks.remove(&ln0) {
                 doc.bookmarks.insert(ln0);
             }
         }
         if let Some(ln0) = toggle_fold_line {
-            let doc = if is_secondary {
-                &mut self.secondary_docs[doc_idx]
-            } else {
-                &mut self.primary_docs[doc_idx]
-            };
+            let doc = &mut self.panes[pane_pos].docs[doc_idx];
             if !doc.folded_starts.remove(&ln0) {
                 doc.folded_starts.insert(ln0);
             }
@@ -4840,7 +5205,7 @@ impl VeloPadApp {
 
         // Dispatch Editor Right-Click Context Menu action
         if let Some(cmd) = editor_ctx_cmd {
-            self.focus_secondary = is_secondary;
+            self.active_pane_id = pane_id;
             match cmd {
                 "undo" => {
                     self.active_doc_mut().undo();
@@ -5008,12 +5373,15 @@ impl VeloPadApp {
     fn render_large_file_pane(
         &mut self,
         ui: &mut egui::Ui,
-        is_secondary: bool,
+        pane_id: usize,
         doc_idx: usize,
         theme: &NppTheme,
         border: Color32,
         accent: Color32,
     ) {
+        let Some(pane_pos) = self.pane_index(pane_id) else {
+            return;
+        };
         let font_size = self.settings.font_size;
         let word_wrap = self.settings.word_wrap;
         let show_lines = self.settings.show_line_numbers;
@@ -5023,11 +5391,7 @@ impl VeloPadApp {
 
         // Ensure line index & editable window are ready
         {
-            let doc = if is_secondary {
-                &mut self.secondary_docs[doc_idx]
-            } else {
-                &mut self.primary_docs[doc_idx]
-            };
+            let doc = &mut self.panes[pane_pos].docs[doc_idx];
             if doc.large_window_line_count == 0 {
                 doc.load_large_window(doc.large_window_start_line);
             }
@@ -5036,11 +5400,7 @@ impl VeloPadApp {
         // 1. Compact Large File Navigation Bar
         let mut nav_target_line: Option<usize> = None;
         let (doc_id, total_bytes, total_lines, win_start, win_lines, read_only, pending_scroll_line) = {
-            let doc = if is_secondary {
-                &self.secondary_docs[doc_idx]
-            } else {
-                &self.primary_docs[doc_idx]
-            };
+            let doc = &self.panes[pane_pos].docs[doc_idx];
             (
                 doc.id,
                 doc.text.len(),
@@ -5109,11 +5469,7 @@ impl VeloPadApp {
                     }
 
                     ui.label(RichText::new(crate::i18n::tx(ui_lang, "Line")).size(11.5));
-                    let doc = if is_secondary {
-                        &mut self.secondary_docs[doc_idx]
-                    } else {
-                        &mut self.primary_docs[doc_idx]
-                    };
+                    let doc = &mut self.panes[pane_pos].docs[doc_idx];
                     let jump_resp = ui.add(
                         egui::TextEdit::singleline(&mut doc.large_jump_input)
                             .desired_width(72.0)
@@ -5129,22 +5485,14 @@ impl VeloPadApp {
             });
 
         if let Some(new_start) = nav_target_line {
-            let doc = if is_secondary {
-                &mut self.secondary_docs[doc_idx]
-            } else {
-                &mut self.primary_docs[doc_idx]
-            };
+            let doc = &mut self.panes[pane_pos].docs[doc_idx];
             doc.load_large_window(new_start);
             doc.pending_scroll_line = Some(1);
         }
 
         // Re-read window metadata after any navigation above
         let (win_start, local_line_count, local_cur_line_1, max_line_chars) = {
-            let doc = if is_secondary {
-                &self.secondary_docs[doc_idx]
-            } else {
-                &self.primary_docs[doc_idx]
-            };
+            let doc = &self.panes[pane_pos].docs[doc_idx];
             let local_lc = doc.large_window_text.bytes().filter(|&b| b == b'\n').count() + 1;
             let (global_ln, _, _) = doc.display_cursor_line_col();
             let local_cur = global_ln.saturating_sub(doc.large_window_start_line).max(1);
@@ -5197,12 +5545,8 @@ impl VeloPadApp {
             0.0
         };
 
-        let edit_id = egui::Id::new(if is_secondary {
-            format!("code_edit_sec_{}", doc_id)
-        } else {
-            format!("code_edit_pri_{}", doc_id)
-        });
-        if self.pending_editor_focus && is_secondary == self.focus_secondary {
+        let edit_id = egui::Id::new(format!("code_edit_p{}_{}", pane_id, doc_id));
+        if self.pending_editor_focus && pane_id == self.active_pane_id {
             ui.ctx().memory_mut(|m| m.request_focus(edit_id));
             self.pending_editor_focus = false;
         }
@@ -5227,22 +5571,14 @@ impl VeloPadApp {
         }
 
         let mut scroll_area = ScrollArea::both()
-            .id_salt(if is_secondary {
-                format!("large_scroll_sec_{}", doc_id)
-            } else {
-                format!("large_scroll_pri_{}", doc_id)
-            })
+            .id_salt(format!("large_scroll_p{}_{}", pane_id, doc_id))
             .auto_shrink([false, false]);
 
         if let Some(target_local_ln) = pending_scroll_line {
             let target_y =
                 ((target_local_ln.saturating_sub(1) as f32) * row_h - avail_size.y * 0.25).max(0.0);
             scroll_area = scroll_area.vertical_scroll_offset(target_y);
-            let doc = if is_secondary {
-                &mut self.secondary_docs[doc_idx]
-            } else {
-                &mut self.primary_docs[doc_idx]
-            };
+            let doc = &mut self.panes[pane_pos].docs[doc_idx];
             doc.pending_scroll_line = None;
         }
 
@@ -5284,11 +5620,7 @@ impl VeloPadApp {
                         .rect_filled(band, 0.0, theme.current_line_bg.to_color32());
                 }
 
-                let doc = if is_secondary {
-                    &mut self.secondary_docs[doc_idx]
-                } else {
-                    &mut self.primary_docs[doc_idx]
-                };
+                let doc = &mut self.panes[pane_pos].docs[doc_idx];
 
                 if doc.pending_cursor_sync {
                     if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), edit_id) {
@@ -5427,6 +5759,169 @@ impl VeloPadApp {
             }
         }
     }
+    /// Recursively render the binary split-pane layout tree with draggable splitters.
+    #[allow(clippy::too_many_arguments)]
+    fn render_split_node(
+        &mut self,
+        ui: &mut egui::Ui,
+        node: &SplitNode,
+        path: &mut Vec<bool>,
+        size: Vec2,
+        border: Color32,
+        accent: Color32,
+        ratio_updates: &mut Vec<(Vec<bool>, f32)>,
+    ) {
+        match node {
+            SplitNode::Leaf(pane_id) => {
+                ui.allocate_ui_with_layout(
+                    size,
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        let clip = ui.clip_rect().intersect(ui.max_rect());
+                        ui.set_clip_rect(clip);
+                        self.render_view_pane(ui, *pane_id);
+                    },
+                );
+            }
+            SplitNode::Split {
+                dir,
+                ratio,
+                first,
+                second,
+            } => {
+                let div_thick = 5.0_f32;
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                match dir {
+                    SplitDir::Horizontal => {
+                        let avail_w = (size.x - div_thick).max(120.0);
+                        let min_pane = 120.0_f32.min(avail_w * 0.45);
+                        let first_w = (avail_w * *ratio)
+                            .clamp(min_pane, (avail_w - min_pane).max(min_pane));
+                        let second_w = (avail_w - first_w).max(min_pane);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::ZERO;
+                            path.push(false);
+                            self.render_split_node(
+                                ui,
+                                first,
+                                path,
+                                vec2(first_w, size.y),
+                                border,
+                                accent,
+                                ratio_updates,
+                            );
+                            path.pop();
+
+                            let (div_r, div_resp) = ui.allocate_exact_size(
+                                vec2(div_thick, size.y),
+                                Sense::click_and_drag(),
+                            );
+                            let active = div_resp.hovered() || div_resp.dragged();
+                            if active {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                            }
+                            if div_resp.dragged() {
+                                let dx = div_resp.drag_delta().x;
+                                if dx != 0.0 {
+                                    ratio_updates.push((
+                                        path.clone(),
+                                        ((first_w + dx) / avail_w).clamp(0.15, 0.85),
+                                    ));
+                                }
+                            } else if div_resp.double_clicked() {
+                                ratio_updates.push((path.clone(), 0.5));
+                            }
+                            let cx = div_r.center().x;
+                            let stroke = if active {
+                                Stroke::new(2.0_f32, accent)
+                            } else {
+                                Stroke::new(1.0_f32, border)
+                            };
+                            ui.painter().line_segment(
+                                [pos2(cx, div_r.top()), pos2(cx, div_r.bottom())],
+                                stroke,
+                            );
+
+                            path.push(true);
+                            self.render_split_node(
+                                ui,
+                                second,
+                                path,
+                                vec2(second_w, size.y),
+                                border,
+                                accent,
+                                ratio_updates,
+                            );
+                            path.pop();
+                        });
+                    }
+                    SplitDir::Vertical => {
+                        let avail_h = (size.y - div_thick).max(120.0);
+                        let min_pane = 100.0_f32.min(avail_h * 0.45);
+                        let first_h = (avail_h * *ratio)
+                            .clamp(min_pane, (avail_h - min_pane).max(min_pane));
+                        let second_h = (avail_h - first_h).max(min_pane);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::ZERO;
+                            path.push(false);
+                            self.render_split_node(
+                                ui,
+                                first,
+                                path,
+                                vec2(size.x, first_h),
+                                border,
+                                accent,
+                                ratio_updates,
+                            );
+                            path.pop();
+
+                            let (div_r, div_resp) = ui.allocate_exact_size(
+                                vec2(size.x, div_thick),
+                                Sense::click_and_drag(),
+                            );
+                            let active = div_resp.hovered() || div_resp.dragged();
+                            if active {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                            }
+                            if div_resp.dragged() {
+                                let dy = div_resp.drag_delta().y;
+                                if dy != 0.0 {
+                                    ratio_updates.push((
+                                        path.clone(),
+                                        ((first_h + dy) / avail_h).clamp(0.15, 0.85),
+                                    ));
+                                }
+                            } else if div_resp.double_clicked() {
+                                ratio_updates.push((path.clone(), 0.5));
+                            }
+                            let cy = div_r.center().y;
+                            let stroke = if active {
+                                Stroke::new(2.0_f32, accent)
+                            } else {
+                                Stroke::new(1.0_f32, border)
+                            };
+                            ui.painter().line_segment(
+                                [pos2(div_r.left(), cy), pos2(div_r.right(), cy)],
+                                stroke,
+                            );
+
+                            path.push(true);
+                            self.render_split_node(
+                                ui,
+                                second,
+                                path,
+                                vec2(size.x, second_h),
+                                border,
+                                accent,
+                                ratio_updates,
+                            );
+                            path.pop();
+                        });
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for VeloPadApp {
@@ -5458,22 +5953,24 @@ impl eframe::App for VeloPadApp {
             self.last_file_poll = Instant::now();
             let syntax = &self.syntax;
             let mut ext_detected: Option<(u64, bool)> = None;
-            for doc in self.primary_docs.iter_mut().chain(self.secondary_docs.iter_mut()) {
-                if doc.tail_monitoring {
-                    if doc.check_external_change() {
-                        if doc.reload_from_disk(syntax).is_ok() {
-                            let end = doc.text.chars().count();
-                            doc.cursor_char = end;
-                            doc.pending_cursor_sync = true;
-                            doc.pending_scroll_line = Some(doc.line_count());
+            for pane in &mut self.panes {
+                for doc in &mut pane.docs {
+                    if doc.tail_monitoring {
+                        if doc.check_external_change() {
+                            if doc.reload_from_disk(syntax).is_ok() {
+                                let end = doc.text.chars().count();
+                                doc.cursor_char = end;
+                                doc.pending_cursor_sync = true;
+                                doc.pending_scroll_line = Some(doc.line_count());
+                            }
                         }
-                    }
-                } else if ext_detected.is_none() && self.external_prompt.is_none() {
-                    if let Some(ref p) = doc.path {
-                        if doc.last_disk_mtime.is_some() && !p.exists() {
-                            ext_detected = Some((doc.id, true));
-                        } else if doc.check_external_change() {
-                            ext_detected = Some((doc.id, false));
+                    } else if ext_detected.is_none() && self.external_prompt.is_none() {
+                        if let Some(ref p) = doc.path {
+                            if doc.last_disk_mtime.is_some() && !p.exists() {
+                                ext_detected = Some((doc.id, true));
+                            } else if doc.check_external_change() {
+                                ext_detected = Some((doc.id, false));
+                            }
                         }
                     }
                 }
@@ -5625,7 +6122,7 @@ impl eframe::App for VeloPadApp {
                                 // Keep editor overlays (edge guide, indent guides) inside the left pane.
                                 let clip = ui.clip_rect().intersect(ui.max_rect());
                                 ui.set_clip_rect(clip);
-                                self.render_view_pane(ui, false);
+                                self.render_view_pane(ui, self.active_pane_id);
                             },
                         );
 
@@ -5694,30 +6191,27 @@ impl eframe::App for VeloPadApp {
                             }
                         }
                     }
-                } else if self.split_view && !self.secondary_docs.is_empty() {
-                    let half_w = (ui.available_width() - 2.0) * 0.5;
-                    let h = ui.available_height();
-                    ui.spacing_mut().item_spacing = Vec2::ZERO;
-                    ui.horizontal(|ui| {
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(half_w, h),
-                            egui::Layout::top_down(egui::Align::LEFT),
-                            |ui| {
-                                self.render_view_pane(ui, false);
-                            },
-                        );
-                        let (div_r, _) = ui.allocate_exact_size(vec2(2.0, h), Sense::hover());
-                        ui.painter().rect_filled(div_r, 0.0, border);
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(half_w, h),
-                            egui::Layout::top_down(egui::Align::LEFT),
-                            |ui| {
-                                self.render_view_pane(ui, true);
-                            },
-                        );
-                    });
+                } else if self.is_split() {
+                    let tree = self.split_tree.clone();
+                    let accent = self.active_theme().tab_accent.to_color32();
+                    let avail = ui.available_size();
+                    let mut ratio_updates: Vec<(Vec<bool>, f32)> = Vec::new();
+                    let mut path = Vec::new();
+                    self.render_split_node(
+                        ui,
+                        &tree,
+                        &mut path,
+                        avail,
+                        border,
+                        accent,
+                        &mut ratio_updates,
+                    );
+                    for (p, r) in ratio_updates {
+                        self.split_tree.set_ratio_at_path(&p, r);
+                    }
                 } else {
-                    self.render_view_pane(ui, false);
+                    let root_id = self.split_tree.first_leaf();
+                    self.render_view_pane(ui, root_id);
                 }
             });
 

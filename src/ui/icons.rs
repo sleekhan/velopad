@@ -19,6 +19,8 @@ pub enum IconKind {
     ZoomIn,
     ZoomOut,
     SplitView,
+    SplitVertical,
+    SplitGrid,
     CompareDiff,
     MarkdownPreview,
     Wysiwyg,
@@ -260,6 +262,17 @@ pub fn paint_icon(p: &Painter, r: Rect, kind: IconKind, fg: Color32, accent: Col
             let frame = Rect::from_min_max(pos2(l + w * 0.10, t + h * 0.16), pos2(l + w * 0.90, t + h * 0.84));
             p.rect_stroke(frame, 1.5, s);
             p.line_segment([pos2(cx, t + h * 0.16), pos2(cx, t + h * 0.84)], s);
+        }
+        IconKind::SplitVertical => {
+            let frame = Rect::from_min_max(pos2(l + w * 0.10, t + h * 0.16), pos2(l + w * 0.90, t + h * 0.84));
+            p.rect_stroke(frame, 1.5, s);
+            p.line_segment([pos2(l + w * 0.10, cy), pos2(l + w * 0.90, cy)], s);
+        }
+        IconKind::SplitGrid => {
+            let frame = Rect::from_min_max(pos2(l + w * 0.10, t + h * 0.16), pos2(l + w * 0.90, t + h * 0.84));
+            p.rect_stroke(frame, 1.5, s);
+            p.line_segment([pos2(cx, t + h * 0.16), pos2(cx, t + h * 0.84)], s_thin);
+            p.line_segment([pos2(l + w * 0.10, cy), pos2(l + w * 0.90, cy)], s_thin);
         }
         IconKind::CompareDiff => {
             // +/- diff bars
