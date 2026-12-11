@@ -89,6 +89,8 @@ pub struct WysiwygState {
     pub image_alt: String,
     pub image_src: String,
     pub mermaid_edit_blocks: BTreeSet<usize>,
+    /// Per-table user-resized column widths (keyed by block index).
+    pub table_col_widths: HashMap<usize, Vec<f32>>,
     pub last_undo_push: Option<Instant>,
     image_cache: HashMap<String, CachedImage>,
 }
@@ -117,6 +119,7 @@ impl Default for WysiwygState {
             image_alt: String::new(),
             image_src: String::new(),
             mermaid_edit_blocks: BTreeSet::new(),
+            table_col_widths: HashMap::new(),
             last_undo_push: None,
             image_cache: HashMap::new(),
         }
@@ -127,6 +130,7 @@ impl WysiwygState {
     /// Ensure `self.blocks` matches `doc.text` whenever the document changes externally.
     pub fn sync_from_doc(&mut self, doc: &Document) {
         if self.doc_id != doc.id || self.doc_revision != doc.edit_revision {
+            let doc_changed = self.doc_id != doc.id;
             self.blocks = parse_markdown_blocks(&doc.text);
             self.doc_id = doc.id;
             self.doc_revision = doc.edit_revision;
@@ -140,6 +144,9 @@ impl WysiwygState {
             self.focused_drag_origin = None;
             self.slash_menu_block = None;
             self.mermaid_edit_blocks.clear();
+            if doc_changed {
+                self.table_col_widths.clear();
+            }
         }
     }
 
@@ -1973,6 +1980,7 @@ fn render_single_block(
     let pending_table_cell = &mut state.pending_table_cell;
     let slash_menu_block = &mut state.slash_menu_block;
     let mermaid_edit_blocks = &mut state.mermaid_edit_blocks;
+    let table_col_widths = &mut state.table_col_widths;
 
     match block {
         WysiwygBlock::Heading { level, text } => {
@@ -2571,136 +2579,205 @@ fn render_single_block(
 
             let cols = headers.len().max(1);
             let total_rows = 1 + rows.len(); // 0 = header, 1..=rows.len() = data rows
-            let col_w = ((ui.available_width() - 12.0) / cols as f32).clamp(90.0, 260.0);
+            let default_col_w = ((ui.available_width() - 12.0) / cols as f32).clamp(90.0, 260.0);
+            let col_widths = table_col_widths
+                .entry(idx)
+                .or_insert_with(|| vec![default_col_w; cols]);
+            if col_widths.len() < cols {
+                col_widths.resize(cols, default_col_w);
+            } else if col_widths.len() > cols {
+                col_widths.truncate(cols);
+            }
+            let widths_snapshot: Vec<f32> = col_widths.clone();
             let mut next_cell_nav: Option<(usize, usize, Option<usize>)> = None; // (row_pos, col, cursor_opt: None=end)
             let mut append_row_for_nav: Option<usize> = None; // col to focus in newly appended row
+            let mut resized_col: Option<(usize, f32)> = None;
+            let mut reset_widths = false;
 
-            Frame::none()
-                .rounding(Rounding::same(5.0))
-                .stroke(Stroke::new(1.0_f32, border))
+            ScrollArea::horizontal()
+                .id_salt(("wysiwyg_tbl_hscroll", block_id))
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                    let mut col_right_xs: Vec<f32> = vec![0.0; cols];
+                    let tbl_frame = Frame::none()
+                        .rounding(Rounding::same(5.0))
+                        .stroke(Stroke::new(1.0_f32, border))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-                    // Header row (row_pos = 0)
-                    ui.horizontal(|ui| {
-                        for c in 0..cols {
-                            let cell_id = Id::new((block_id, "tbl_cell", 0usize, c));
-                            let want_cell = pending_table_cell
-                                .filter(|&(b, r, col, _)| b == idx && r == 0 && col == c);
-                            let is_cell_focused = ui.memory(|m| m.has_focus(cell_id));
-                            let cell_stroke = if is_cell_focused {
-                                Stroke::new(1.4_f32, accent)
-                            } else {
-                                Stroke::new(0.5_f32, border)
-                            };
-                            Frame::none()
-                                .fill(hdr_bg)
-                                .stroke(cell_stroke)
-                                .inner_margin(Margin::symmetric(8.0, 6.0))
-                                .show(ui, |ui| {
-                                    ui.set_width(col_w);
-                                    if !read_only {
-                                        let nav = render_table_cell_edit(
-                                            ui,
-                                            cell_id,
-                                            idx,
-                                            0,
-                                            c,
-                                            total_rows,
-                                            cols,
-                                            &mut headers[c],
-                                            col_w - 16.0,
-                                            FontId::proportional(base_sz * 0.94),
-                                            accent,
-                                            "Header",
-                                            want_cell.map(|(_, _, _, cur)| cur),
-                                            pending_table_cell,
-                                            active_block,
-                                            dirty_typing,
-                                            commands,
-                                        );
-                                        if let Some(TableCellNav::Move(nr, nc, cur)) = nav {
-                                            next_cell_nav = Some((nr, nc, cur));
-                                        } else if let Some(TableCellNav::AppendRowAndFocus(nc)) = nav {
-                                            append_row_for_nav = Some(nc);
-                                        }
+                            // Header row (row_pos = 0)
+                            ui.horizontal(|ui| {
+                                for c in 0..cols {
+                                    let cw = widths_snapshot[c];
+                                    let cell_id = Id::new((block_id, "tbl_cell", 0usize, c));
+                                    let want_cell = pending_table_cell
+                                        .filter(|&(b, r, col, _)| b == idx && r == 0 && col == c);
+                                    let is_cell_focused = ui.memory(|m| m.has_focus(cell_id));
+                                    let cell_stroke = if is_cell_focused {
+                                        Stroke::new(1.4_f32, accent)
                                     } else {
-                                        ui.label(
-                                            RichText::new(&headers[c])
-                                                .strong()
-                                                .size(base_sz * 0.94)
-                                                .color(accent),
+                                        Stroke::new(0.5_f32, border)
+                                    };
+                                    let cell_resp = Frame::none()
+                                        .fill(hdr_bg)
+                                        .stroke(cell_stroke)
+                                        .inner_margin(Margin::symmetric(8.0, 6.0))
+                                        .show(ui, |ui| {
+                                            ui.set_width(cw);
+                                            if !read_only {
+                                                let nav = render_table_cell_edit(
+                                                    ui,
+                                                    cell_id,
+                                                    idx,
+                                                    0,
+                                                    c,
+                                                    total_rows,
+                                                    cols,
+                                                    &mut headers[c],
+                                                    (cw - 16.0).max(24.0),
+                                                    FontId::proportional(base_sz * 0.94),
+                                                    accent,
+                                                    "Header",
+                                                    want_cell.map(|(_, _, _, cur)| cur),
+                                                    pending_table_cell,
+                                                    active_block,
+                                                    dirty_typing,
+                                                    commands,
+                                                );
+                                                if let Some(TableCellNav::Move(nr, nc, cur)) = nav {
+                                                    next_cell_nav = Some((nr, nc, cur));
+                                                } else if let Some(
+                                                    TableCellNav::AppendRowAndFocus(nc),
+                                                ) = nav
+                                                {
+                                                    append_row_for_nav = Some(nc);
+                                                }
+                                            } else {
+                                                ui.label(
+                                                    RichText::new(&headers[c])
+                                                        .strong()
+                                                        .size(base_sz * 0.94)
+                                                        .color(accent),
+                                                );
+                                            }
+                                        });
+                                    col_right_xs[c] = cell_resp.response.rect.right();
+                                }
+                            });
+
+                            // Body rows (row_pos = 1 + r_idx)
+                            for (r_idx, row) in rows.iter_mut().enumerate() {
+                                if row.len() < cols {
+                                    row.resize(cols, String::new());
+                                }
+                                let row_pos = 1 + r_idx;
+                                let fill = if r_idx % 2 == 1 {
+                                    row_alt_bg
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                ui.horizontal(|ui| {
+                                    for c in 0..cols {
+                                        let cw = widths_snapshot[c];
+                                        let cell_id = Id::new((block_id, "tbl_cell", row_pos, c));
+                                        let want_cell = pending_table_cell.filter(
+                                            |&(b, r, col, _)| b == idx && r == row_pos && col == c,
                                         );
+                                        let is_cell_focused = ui.memory(|m| m.has_focus(cell_id));
+                                        let cell_stroke = if is_cell_focused {
+                                            Stroke::new(1.4_f32, accent)
+                                        } else {
+                                            Stroke::new(0.5_f32, border)
+                                        };
+                                        Frame::none()
+                                            .fill(fill)
+                                            .stroke(cell_stroke)
+                                            .inner_margin(Margin::symmetric(8.0, 5.0))
+                                            .show(ui, |ui| {
+                                                ui.set_width(cw);
+                                                if !read_only {
+                                                    let nav = render_table_cell_edit(
+                                                        ui,
+                                                        cell_id,
+                                                        idx,
+                                                        row_pos,
+                                                        c,
+                                                        total_rows,
+                                                        cols,
+                                                        &mut row[c],
+                                                        (cw - 16.0).max(24.0),
+                                                        FontId::proportional(base_sz * 0.92),
+                                                        fg,
+                                                        "",
+                                                        want_cell.map(|(_, _, _, cur)| cur),
+                                                        pending_table_cell,
+                                                        active_block,
+                                                        dirty_typing,
+                                                        commands,
+                                                    );
+                                                    if let Some(TableCellNav::Move(nr, nc, cur)) =
+                                                        nav
+                                                    {
+                                                        next_cell_nav = Some((nr, nc, cur));
+                                                    } else if let Some(
+                                                        TableCellNav::AppendRowAndFocus(nc),
+                                                    ) = nav
+                                                    {
+                                                        append_row_for_nav = Some(nc);
+                                                    }
+                                                } else {
+                                                    ui.label(
+                                                        RichText::new(&row[c])
+                                                            .size(base_sz * 0.92)
+                                                            .color(fg),
+                                                    );
+                                                }
+                                            });
                                     }
                                 });
-                        }
-                    });
-
-                    // Body rows (row_pos = 1 + r_idx)
-                    for (r_idx, row) in rows.iter_mut().enumerate() {
-                        if row.len() < cols {
-                            row.resize(cols, String::new());
-                        }
-                        let row_pos = 1 + r_idx;
-                        let fill = if r_idx % 2 == 1 {
-                            row_alt_bg
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        ui.horizontal(|ui| {
-                            for c in 0..cols {
-                                let cell_id = Id::new((block_id, "tbl_cell", row_pos, c));
-                                let want_cell = pending_table_cell
-                                    .filter(|&(b, r, col, _)| b == idx && r == row_pos && col == c);
-                                let is_cell_focused = ui.memory(|m| m.has_focus(cell_id));
-                                let cell_stroke = if is_cell_focused {
-                                    Stroke::new(1.4_f32, accent)
-                                } else {
-                                    Stroke::new(0.5_f32, border)
-                                };
-                                Frame::none()
-                                    .fill(fill)
-                                    .stroke(cell_stroke)
-                                    .inner_margin(Margin::symmetric(8.0, 5.0))
-                                    .show(ui, |ui| {
-                                        ui.set_width(col_w);
-                                        if !read_only {
-                                            let nav = render_table_cell_edit(
-                                                ui,
-                                                cell_id,
-                                                idx,
-                                                row_pos,
-                                                c,
-                                                total_rows,
-                                                cols,
-                                                &mut row[c],
-                                                col_w - 16.0,
-                                                FontId::proportional(base_sz * 0.92),
-                                                fg,
-                                                "",
-                                                want_cell.map(|(_, _, _, cur)| cur),
-                                                pending_table_cell,
-                                                active_block,
-                                                dirty_typing,
-                                                commands,
-                                            );
-                                            if let Some(TableCellNav::Move(nr, nc, cur)) = nav {
-                                                next_cell_nav = Some((nr, nc, cur));
-                                            } else if let Some(TableCellNav::AppendRowAndFocus(nc)) = nav {
-                                                append_row_for_nav = Some(nc);
-                                            }
-                                        } else {
-                                            ui.label(
-                                                RichText::new(&row[c])
-                                                    .size(base_sz * 0.92)
-                                                    .color(fg),
-                                            );
-                                        }
-                                    });
                             }
                         });
+
+                    // Full-height draggable column border handles (double-click to reset)
+                    let tbl_rect = tbl_frame.response.rect;
+                    for (c, &rx) in col_right_xs.iter().enumerate() {
+                        let handle_rect = Rect::from_min_max(
+                            pos2(rx - 3.5, tbl_rect.top()),
+                            pos2(rx + 3.5, tbl_rect.bottom()),
+                        );
+                        let h_resp = ui.interact(
+                            handle_rect,
+                            Id::new((block_id, "tbl_col_resize", c)),
+                            Sense::click_and_drag(),
+                        );
+                        let active = h_resp.hovered() || h_resp.dragged();
+                        if active {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                            ui.painter().line_segment(
+                                [pos2(rx, tbl_rect.top()), pos2(rx, tbl_rect.bottom())],
+                                Stroke::new(2.0_f32, accent),
+                            );
+                        }
+                        if h_resp.dragged() {
+                            let dx = h_resp.drag_delta().x;
+                            if dx != 0.0 {
+                                resized_col = Some((c, (widths_snapshot[c] + dx).clamp(56.0, 640.0)));
+                            }
+                        } else if h_resp.double_clicked() {
+                            reset_widths = true;
+                        }
                     }
                 });
+
+            if let Some((c, new_w)) = resized_col {
+                if let Some(ws) = table_col_widths.get_mut(&idx) {
+                    if c < ws.len() {
+                        ws[c] = new_w;
+                    }
+                }
+            }
+            if reset_widths {
+                table_col_widths.insert(idx, vec![default_col_w; cols]);
+            }
 
             // Apply deferred intra-table cell navigation
             if let Some(target_col) = append_row_for_nav {
