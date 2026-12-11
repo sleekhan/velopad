@@ -4223,6 +4223,15 @@ impl VeloPadApp {
                         editor_ctx_cmd = Some("find_refs");
                         ui.close_menu();
                     }
+                    if sel_preview.is_some() {
+                        if ui
+                            .button(crate::i18n::tx(ui_lang, "Remove Empty Lines in Selection"))
+                            .clicked()
+                        {
+                            editor_ctx_cmd = Some("rm_blank");
+                            ui.close_menu();
+                        }
+                    }
                     if sel_is_url {
                         if ui.button(ctx_tr.ctx_open_url).clicked() {
                             editor_ctx_cmd = Some("open_url");
@@ -4302,6 +4311,10 @@ impl VeloPadApp {
                         }
                         if ui.button(ctx_tr.edit_rm_empty).clicked() {
                             editor_ctx_cmd = Some("rm_empty");
+                            ui.close_menu();
+                        }
+                        if ui.button(ctx_tr.edit_rm_blank).clicked() {
+                            editor_ctx_cmd = Some("rm_blank");
                             ui.close_menu();
                         }
                         if ui.button(ctx_tr.edit_rm_dup).clicked() {
@@ -4652,6 +4665,7 @@ impl VeloPadApp {
                 "join_lines" => self.active_doc_mut().join_lines(),
                 "trim_trailing" => self.active_doc_mut().trim_trailing_space(),
                 "rm_empty" => self.active_doc_mut().remove_empty_lines(false),
+                "rm_blank" => self.active_doc_mut().remove_empty_lines(true),
                 "rm_dup" => self.active_doc_mut().remove_duplicate_lines(false),
                 "sort_asc" => self.active_doc_mut().sort_lines(SortKind::LexAsc),
                 "sort_desc" => self.active_doc_mut().sort_lines(SortKind::LexDesc),

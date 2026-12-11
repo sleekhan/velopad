@@ -317,6 +317,7 @@ impl Document {
         if self.is_large_file() {
             self.load_large_window(0);
         }
+        self.pending_cursor_sync = true;
         self.update_dirty();
     }
 
@@ -966,6 +967,7 @@ impl Document {
         } else {
             self.text = f(&self.text);
         }
+        self.pending_cursor_sync = true;
         self.update_dirty();
     }
 
@@ -991,6 +993,7 @@ impl Document {
             self.text.insert_str(le, &format!("\n{}", line_str));
             self.cursor_char = self.byte_to_char(le + 1 + line_str.len());
         }
+        self.pending_cursor_sync = true;
         self.update_dirty();
     }
 
@@ -1020,6 +1023,7 @@ impl Document {
             let new_b = self.line_start_byte(idx + 1);
             self.cursor_char = self.byte_to_char(new_b) + col_1.saturating_sub(1);
         }
+        self.pending_cursor_sync = true;
         self.update_dirty();
     }
 
@@ -1037,6 +1041,7 @@ impl Document {
             self.text.insert(le, '\n');
             self.cursor_char = self.byte_to_char(le + 1);
         }
+        self.pending_cursor_sync = true;
         self.update_dirty();
     }
 
@@ -1064,6 +1069,7 @@ impl Document {
                 self.text.replace_range(le..(next_start + ws_len), " ");
             }
         }
+        self.pending_cursor_sync = true;
         self.update_dirty();
     }
 
@@ -1100,7 +1106,9 @@ impl Document {
 
     pub fn remove_empty_lines(&mut self, include_blank_only: bool) {
         self.transform_selection_or_all(|input| {
-            input
+            let has_trailing_nl = input.ends_with('\n');
+            let body = input.strip_suffix('\n').unwrap_or(input);
+            let mut out = body
                 .split('\n')
                 .filter(|line| {
                     if include_blank_only {
@@ -1110,7 +1118,11 @@ impl Document {
                     }
                 })
                 .collect::<Vec<_>>()
-                .join("\n")
+                .join("\n");
+            if has_trailing_nl && !out.is_empty() {
+                out.push('\n');
+            }
+            out
         });
     }
 
@@ -1264,6 +1276,7 @@ impl Document {
             l.insert_str(0, &pad);
         }
         self.text = lines.join("\n");
+        self.pending_cursor_sync = true;
         self.update_dirty();
     }
 
@@ -1284,6 +1297,7 @@ impl Document {
             }
         }
         self.text = lines.join("\n");
+        self.pending_cursor_sync = true;
         self.update_dirty();
     }
 
@@ -1316,6 +1330,7 @@ impl Document {
             }
         }
         self.text = lines.join("\n");
+        self.pending_cursor_sync = true;
         self.update_dirty();
     }
 
@@ -1390,6 +1405,7 @@ impl Document {
             }
         }
         self.text = lines.join("\n");
+        self.pending_cursor_sync = true;
         self.update_dirty();
     }
 
@@ -1925,6 +1941,21 @@ mod tests {
         assert_eq!(doc.text, "10 apple\n2 banana\n30 cherry");
         doc.sort_lines(SortKind::IntAsc);
         assert_eq!(doc.text, "2 banana\n10 apple\n30 cherry");
+    }
+
+    #[test]
+    fn test_remove_empty_lines_in_selection() {
+        let mut doc = Document::new_untitled(1, 1);
+        doc.text = "keep1\n\na\n\n   \nb\n\nkeep2".to_string();
+        // Select "a\n\n   \nb\n" (with trailing newline)
+        let start = doc.text.find("a\n").unwrap();
+        let end = doc.text.find("\nkeep2").unwrap();
+        doc.selection_chars = Some((doc.byte_to_char(start), doc.byte_to_char(end)));
+        doc.pending_cursor_sync = false;
+
+        doc.remove_empty_lines(true);
+        assert_eq!(doc.text, "keep1\n\na\nb\n\nkeep2");
+        assert!(doc.pending_cursor_sync);
     }
 
     #[test]
