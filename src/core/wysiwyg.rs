@@ -106,6 +106,10 @@ pub enum WysiwygBlock {
         alignments: Vec<TableAlign>,
         rows: Vec<Vec<String>>,
     },
+    Image {
+        alt: String,
+        src: String,
+    },
     Divider,
 }
 
@@ -135,7 +139,7 @@ impl WysiwygBlock {
             | WysiwygBlock::Blockquote { text } => text.is_empty(),
             WysiwygBlock::Callout { title, text, .. } => title.is_empty() && text.is_empty(),
             WysiwygBlock::CodeBlock { code, .. } => code.is_empty(),
-            WysiwygBlock::Table { .. } | WysiwygBlock::Divider => false,
+            WysiwygBlock::Table { .. } | WysiwygBlock::Image { .. } | WysiwygBlock::Divider => false,
         }
     }
 
@@ -149,7 +153,7 @@ impl WysiwygBlock {
             | WysiwygBlock::Blockquote { text }
             | WysiwygBlock::Callout { text, .. } => Some(text),
             WysiwygBlock::CodeBlock { code, .. } => Some(code),
-            WysiwygBlock::Table { .. } | WysiwygBlock::Divider => None,
+            WysiwygBlock::Table { .. } | WysiwygBlock::Image { .. } | WysiwygBlock::Divider => None,
         }
     }
 
@@ -163,7 +167,7 @@ impl WysiwygBlock {
             | WysiwygBlock::Blockquote { text }
             | WysiwygBlock::Callout { text, .. } => Some(text),
             WysiwygBlock::CodeBlock { code, .. } => Some(code),
-            WysiwygBlock::Table { .. } | WysiwygBlock::Divider => None,
+            WysiwygBlock::Table { .. } | WysiwygBlock::Image { .. } | WysiwygBlock::Divider => None,
         }
     }
 
@@ -183,6 +187,7 @@ impl WysiwygBlock {
             WysiwygBlock::Callout { kind, .. } => kind.label(),
             WysiwygBlock::CodeBlock { .. } => "Code block",
             WysiwygBlock::Table { .. } => "Table",
+            WysiwygBlock::Image { .. } => "Image",
             WysiwygBlock::Divider => "Divider",
         }
     }
@@ -257,6 +262,13 @@ pub fn parse_markdown_blocks(md: &str) -> Vec<WysiwygBlock> {
         // 3. ATX Heading (# .. ######)
         if let Some((level, text)) = parse_atx_heading(trimmed) {
             blocks.push(WysiwygBlock::Heading { level, text });
+            i += 1;
+            continue;
+        }
+
+        // 3b. Standalone Image (![alt](src))
+        if let Some((alt, src)) = parse_image_block(trimmed) {
+            blocks.push(WysiwygBlock::Image { alt, src });
             i += 1;
             continue;
         }
@@ -355,6 +367,7 @@ pub fn parse_markdown_blocks(md: &str) -> Vec<WysiwygBlock> {
                 || parse_fence_open(nt).is_some()
                 || is_thematic_break(nt)
                 || parse_atx_heading(nt).is_some()
+                || parse_image_block(nt).is_some()
                 || nt.starts_with('>')
                 || parse_task_item(next).is_some()
                 || parse_bullet_item(next).is_some()
@@ -423,6 +436,24 @@ fn parse_atx_heading(trimmed: &str) -> Option<(u8, String)> {
     }
     let text = rest.trim().trim_end_matches('#').trim_end().to_string();
     Some((hashes as u8, text))
+}
+
+fn parse_image_block(trimmed: &str) -> Option<(String, String)> {
+    let rest = trimmed.strip_prefix("![")?;
+    let close_bracket = rest.find("](")?;
+    let alt = rest[..close_bracket].to_string();
+    let after = &rest[close_bracket + 2..];
+    let src_raw = after.strip_suffix(')')?;
+    let src_trim = src_raw.trim();
+    let src = if src_trim.starts_with('<') && src_trim.ends_with('>') && src_trim.len() >= 2 {
+        src_trim[1..src_trim.len() - 1].to_string()
+    } else {
+        src_trim.to_string()
+    };
+    if src.is_empty() {
+        return None;
+    }
+    Some((alt, src))
 }
 
 fn parse_callout_lines(q_lines: &[&str]) -> Option<(CalloutKind, String, String)> {
@@ -730,6 +761,19 @@ pub fn serialize_markdown_blocks(blocks: &[WysiwygBlock]) -> String {
                         out.push_str(" |");
                     }
                 }
+            }
+            WysiwygBlock::Image { alt, src } => {
+                out.push_str("![");
+                out.push_str(alt);
+                out.push_str("](");
+                if src.contains(' ') {
+                    out.push('<');
+                    out.push_str(src);
+                    out.push('>');
+                } else {
+                    out.push_str(src);
+                }
+                out.push(')');
             }
             WysiwygBlock::Divider => {
                 out.push_str("---");
@@ -1213,5 +1257,28 @@ fn main() {
         assert!(spans
             .iter()
             .any(|sp| sp.link.as_deref() == Some("https://example.com") && sp.text == "링크"));
+    }
+
+    #[test]
+    fn roundtrip_image_blocks_with_and_without_spaces() {
+        let md = "![아키텍처](assets/arch.png)\n\n![스크린샷](</Users/test/My Photos/shot 1.png>)";
+        let blocks = parse_markdown_blocks(md);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(
+            blocks[0],
+            WysiwygBlock::Image {
+                alt: "아키텍처".to_string(),
+                src: "assets/arch.png".to_string()
+            }
+        );
+        assert_eq!(
+            blocks[1],
+            WysiwygBlock::Image {
+                alt: "스크린샷".to_string(),
+                src: "/Users/test/My Photos/shot 1.png".to_string()
+            }
+        );
+        let ser = serialize_markdown_blocks(&blocks);
+        assert_eq!(parse_markdown_blocks(&ser), blocks);
     }
 }

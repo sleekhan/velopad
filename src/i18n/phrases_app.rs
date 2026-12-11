@@ -57,6 +57,8 @@ pub const PHRASES_APP: &[Phrase] = &[
     ("Task List", "할 일 체크리스트", "タスクリスト", "任务列表"),
     ("Insert Table", "표 삽입", "表を挿入", "插入表格"),
     ("Insert Code Block", "코드 블록 삽입", "コードブロックを挿入", "插入代码块"),
+    ("Insert Image", "이미지 삽입", "画像を挿入", "插入图片"),
+    ("Browse...", "파일 선택...", "参照...", "浏览..."),
     ("Source", "소스", "ソース", "源码"),
     ("Switch to Markdown Source", "마크다운 소스 편집기로 전환", "Markdown ソース編集に切替", "切换到 Markdown 源码编辑"),
     ("Type '/' for commands, or start writing Markdown...", "'/'를 입력해 블록을 추가하거나 마크다운을 작성하세요...", "'/' でブロック挿入、または Markdown を入力...", "输入 '/' 插入块，或开始编写 Markdown..."),

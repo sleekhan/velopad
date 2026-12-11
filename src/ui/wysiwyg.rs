@@ -1,15 +1,17 @@
 //! Confluence-style Markdown WYSIWYG Editor UI for VeloPad.
 //!
-//! Renders a clean, centered document canvas with a rich formatting toolbar,
-//! inline direct editing, `/` slash commands, Markdown input rules (`# `, `- `,
-//! `1. `, `[] `, `> `, ```` ``` ````, `---`), interactive task checkboxes,
-//! Confluence-style Callout panels (Info/Tip/Warning/Note), interactive tables,
-//! syntax-highlighted code blocks, and live Mermaid diagram blocks.
+//! Renders a clean, left-aligned document canvas with a rich formatting toolbar,
+//! always-interactive live-styled Markdown blocks (instant click & persistent
+//! selection), full Up/Down/Left/Right cross-block arrow navigation, `/` slash
+//! commands, Markdown input rules (`# `, `- `, `1. `, `[] `, `> `, ```` ``` ````,
+//! `---`), interactive task checkboxes, Confluence-style Callout panels
+//! (Info/Tip/Warning/Note), interactive tables, syntax-highlighted code blocks,
+//! live Mermaid diagrams, and inline Image blocks.
 
 use crate::core::document::Document;
 use crate::core::mermaid::parse_mermaid;
 use crate::core::wysiwyg::{
-    apply_markdown_input_rule, insert_markdown_link, parse_inline_spans, parse_markdown_blocks,
+    apply_markdown_input_rule, insert_markdown_link, parse_markdown_blocks,
     renumber_ordered_lists, serialize_markdown_blocks, toggle_inline_wrap, CalloutKind,
     TableAlign, WysiwygBlock,
 };
@@ -19,10 +21,12 @@ use crate::theme::syntax::SyntaxEngine;
 use crate::ui::preview::render_mermaid_card;
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
 use egui::{
-    pos2, vec2, Color32, FontFamily, FontId, Frame, Id, Key, Margin, Modifiers, RichText,
-    Rounding, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2,
+    pos2, vec2, Color32, ColorImage, FontFamily, FontId, Frame, Id, Key, Margin, Modifiers,
+    RichText, Rounding, ScrollArea, Sense, Stroke, TextEdit, TextureHandle, TextureOptions, Ui,
+    Vec2,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use syntect::highlighting::Theme as SynTheme;
 
@@ -33,6 +37,14 @@ pub struct WysiwygAction {
     pub modified: bool,
 }
 
+enum CachedImage {
+    Loaded {
+        texture: TextureHandle,
+        size: Vec2,
+    },
+    Failed(String),
+}
+
 /// Persistent UI state for the Confluence-style WYSIWYG editor.
 pub struct WysiwygState {
     pub doc_id: u64,
@@ -40,6 +52,9 @@ pub struct WysiwygState {
     pub blocks: Vec<WysiwygBlock>,
     pub active_block: Option<usize>,
     pub active_selection: Option<(usize, usize)>,
+    /// Visual row/column snapshot of the active block's caret from the previous frame:
+    /// `(block_idx, row, total_rows, col)`. Used for Up/Down cross-block navigation.
+    pub active_rcursor: Option<(usize, usize, usize, usize)>,
     pub pending_focus_block: Option<usize>,
     pub pending_cursor_range: Option<(usize, usize)>,
     pub slash_menu_block: Option<usize>,
@@ -47,8 +62,12 @@ pub struct WysiwygState {
     pub show_link_popup: bool,
     pub link_label: String,
     pub link_url: String,
+    pub show_image_popup: bool,
+    pub image_alt: String,
+    pub image_src: String,
     pub mermaid_edit_blocks: BTreeSet<usize>,
     pub last_undo_push: Option<Instant>,
+    image_cache: HashMap<String, CachedImage>,
 }
 
 impl Default for WysiwygState {
@@ -59,6 +78,7 @@ impl Default for WysiwygState {
             blocks: vec![WysiwygBlock::empty_paragraph()],
             active_block: None,
             active_selection: None,
+            active_rcursor: None,
             pending_focus_block: None,
             pending_cursor_range: None,
             slash_menu_block: None,
@@ -66,8 +86,12 @@ impl Default for WysiwygState {
             show_link_popup: false,
             link_label: String::new(),
             link_url: "https://".to_string(),
+            show_image_popup: false,
+            image_alt: String::new(),
+            image_src: String::new(),
             mermaid_edit_blocks: BTreeSet::new(),
             last_undo_push: None,
+            image_cache: HashMap::new(),
         }
     }
 }
@@ -142,10 +166,12 @@ impl WysiwygState {
         if idx >= self.blocks.len() {
             return false;
         }
-        let cur_text = self.blocks[idx]
-            .text_ref()
-            .unwrap_or("")
-            .to_string();
+        if matches!(target, BlockConvertTarget::Image) {
+            self.show_image_popup = true;
+            self.show_link_popup = false;
+            return false;
+        }
+        let cur_text = self.blocks[idx].text_ref().unwrap_or("").to_string();
         let new_block = match target {
             BlockConvertTarget::Paragraph => WysiwygBlock::Paragraph { text: cur_text },
             BlockConvertTarget::Heading(lvl) => WysiwygBlock::Heading {
@@ -178,6 +204,7 @@ impl WysiwygState {
             },
             BlockConvertTarget::Table => WysiwygBlock::default_table(),
             BlockConvertTarget::Mermaid => WysiwygBlock::default_mermaid(),
+            BlockConvertTarget::Image => unreachable!(),
             BlockConvertTarget::Divider => WysiwygBlock::Divider,
         };
         self.blocks[idx] = new_block;
@@ -198,6 +225,44 @@ impl WysiwygState {
         self.pending_cursor_range = Some((0, 0));
         insert_at
     }
+
+    fn find_prev_editable(&self, from_idx: usize) -> Option<usize> {
+        (0..from_idx)
+            .rev()
+            .find(|&i| self.blocks[i].text_ref().is_some())
+    }
+
+    fn find_next_editable(&self, from_idx: usize) -> Option<usize> {
+        ((from_idx + 1)..self.blocks.len()).find(|&i| self.blocks[i].text_ref().is_some())
+    }
+
+    fn get_or_load_image(
+        &mut self,
+        ctx: &egui::Context,
+        src: &str,
+        doc_dir: Option<&Path>,
+    ) -> &CachedImage {
+        let resolved = resolve_image_path(src, doc_dir);
+        let cache_key = resolved
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| src.to_string());
+
+        if !self.image_cache.contains_key(&cache_key) {
+            let entry = if src.starts_with("http://") || src.starts_with("https://") {
+                CachedImage::Failed("Remote image URL".to_string())
+            } else if let Some(path) = resolved {
+                match load_image_texture(ctx, &path, &cache_key) {
+                    Ok((texture, size)) => CachedImage::Loaded { texture, size },
+                    Err(e) => CachedImage::Failed(e),
+                }
+            } else {
+                CachedImage::Failed(format!("File not found: {}", src))
+            };
+            self.image_cache.insert(cache_key.clone(), entry);
+        }
+        self.image_cache.get(&cache_key).unwrap()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -212,11 +277,20 @@ enum BlockConvertTarget {
     Code(&'static str),
     Table,
     Mermaid,
+    Image,
     Divider,
 }
 
 enum BlockCommand {
     Focus(usize, Option<(usize, usize)>),
+    MoveFocusPrev {
+        from_idx: usize,
+        preferred_col: Option<usize>,
+    },
+    MoveFocusNext {
+        from_idx: usize,
+        preferred_col: Option<usize>,
+    },
     InsertAfter(usize, WysiwygBlock),
     SplitBlock {
         idx: usize,
@@ -231,7 +305,7 @@ enum BlockCommand {
     ApplySlash(usize, BlockConvertTarget),
 }
 
-/// Render the full Confluence-style WYSIWYG editor pane (toolbar + centered document canvas).
+/// Render the full Confluence-style WYSIWYG editor pane (toolbar + document canvas).
 #[allow(clippy::too_many_arguments)]
 pub fn render_wysiwyg_editor(
     ui: &mut Ui,
@@ -257,6 +331,7 @@ pub fn render_wysiwyg_editor(
     let muted = theme.text_muted.to_color32();
     let toolbar_bg = theme.tab_bar_bg.to_color32();
     let read_only = doc.read_only;
+    let doc_dir: Option<PathBuf> = doc.path.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf()));
 
     let mut dirty_typing = false;
     let mut dirty_structural = false;
@@ -285,6 +360,7 @@ pub fn render_wysiwyg_editor(
         }
         if open_link {
             state.show_link_popup = true;
+            state.show_image_popup = false;
         }
     }
 
@@ -320,7 +396,10 @@ pub fn render_wysiwyg_editor(
                             ("Code block", BlockConvertTarget::Code("")),
                             ("ℹ Info panel", BlockConvertTarget::Callout(CalloutKind::Info)),
                             ("✔ Tip panel", BlockConvertTarget::Callout(CalloutKind::Tip)),
-                            ("⚠ Warning panel", BlockConvertTarget::Callout(CalloutKind::Warning)),
+                            (
+                                "⚠ Warning panel",
+                                BlockConvertTarget::Callout(CalloutKind::Warning),
+                            ),
                             ("✎ Note panel", BlockConvertTarget::Callout(CalloutKind::Note)),
                         ];
                         for (label, target) in styles {
@@ -389,6 +468,9 @@ pub fn render_wysiwyg_editor(
                     && !read_only
                 {
                     state.show_link_popup = !state.show_link_popup;
+                    if state.show_link_popup {
+                        state.show_image_popup = false;
+                    }
                 }
 
                 toolbar_vsep(ui, border);
@@ -451,6 +533,22 @@ pub fn render_wysiwyg_editor(
                     .active_block
                     .unwrap_or_else(|| state.blocks.len().saturating_sub(1));
 
+                if pill_btn(
+                    ui,
+                    "+ Image",
+                    state.show_image_popup,
+                    accent,
+                    fg,
+                    tx(lang, "Insert Image"),
+                )
+                .clicked()
+                    && !read_only
+                {
+                    state.show_image_popup = !state.show_image_popup;
+                    if state.show_image_popup {
+                        state.show_link_popup = false;
+                    }
+                }
                 if pill_btn(ui, "+ Table", false, accent, fg, tx(lang, "Insert Table")).clicked()
                     && !read_only
                 {
@@ -470,40 +568,37 @@ pub fn render_wysiwyg_editor(
                     );
                     dirty_structural = true;
                 }
-                ui.menu_button(
-                    RichText::new("+ Panel ▾").size(11.8).color(fg),
-                    |ui| {
-                        for &kind in CalloutKind::all() {
-                            if ui
-                                .button(format!("{}  {} Panel", kind.icon(), kind.label()))
-                                .clicked()
-                                && !read_only
-                            {
-                                state.insert_block_after(
-                                    anchor_idx,
-                                    WysiwygBlock::Callout {
-                                        kind,
-                                        title: kind.label().to_string(),
-                                        text: String::new(),
-                                    },
-                                );
-                                dirty_structural = true;
-                                ui.close_menu();
-                            }
-                        }
-                        ui.separator();
-                        if ui.button("◇  Mermaid Diagram").clicked() && !read_only {
-                            state.insert_block_after(anchor_idx, WysiwygBlock::default_mermaid());
+                ui.menu_button(RichText::new("+ Panel ▾").size(11.8).color(fg), |ui| {
+                    for &kind in CalloutKind::all() {
+                        if ui
+                            .button(format!("{}  {} Panel", kind.icon(), kind.label()))
+                            .clicked()
+                            && !read_only
+                        {
+                            state.insert_block_after(
+                                anchor_idx,
+                                WysiwygBlock::Callout {
+                                    kind,
+                                    title: kind.label().to_string(),
+                                    text: String::new(),
+                                },
+                            );
                             dirty_structural = true;
                             ui.close_menu();
                         }
-                        if ui.button("―  Divider").clicked() && !read_only {
-                            state.insert_block_after(anchor_idx, WysiwygBlock::Divider);
-                            dirty_structural = true;
-                            ui.close_menu();
-                        }
-                    },
-                );
+                    }
+                    ui.separator();
+                    if ui.button("◇  Mermaid Diagram").clicked() && !read_only {
+                        state.insert_block_after(anchor_idx, WysiwygBlock::default_mermaid());
+                        dirty_structural = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("―  Divider").clicked() && !read_only {
+                        state.insert_block_after(anchor_idx, WysiwygBlock::Divider);
+                        dirty_structural = true;
+                        ui.close_menu();
+                    }
+                });
 
                 // Right-aligned controls: Zoom, HTML Export, Source Mode
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -585,12 +680,8 @@ pub fn render_wysiwyg_editor(
                                 } else {
                                     state.link_url.trim()
                                 };
-                                let sel = insert_markdown_link(
-                                    text,
-                                    state.active_selection,
-                                    lbl,
-                                    url,
-                                );
+                                let sel =
+                                    insert_markdown_link(text, state.active_selection, lbl, url);
                                 state.active_selection = Some(sel);
                                 state.pending_focus_block = Some(idx);
                                 state.pending_cursor_range = Some(sel);
@@ -602,6 +693,72 @@ pub fn render_wysiwyg_editor(
                     }
                     if ui.small_button("×").clicked() {
                         state.show_link_popup = false;
+                    }
+                });
+            });
+    }
+
+    // Optional inline Image insertion bar (local file picker or URL)
+    if state.show_image_popup && !read_only {
+        Frame::none()
+            .fill(theme.chrome_bg.to_color32())
+            .inner_margin(Margin::symmetric(14.0, 6.0))
+            .stroke(Stroke::new(0.5_f32, border))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(tx(lang, "Insert Image"))
+                            .strong()
+                            .size(12.0)
+                            .color(accent),
+                    );
+                    if ui.button(tx(lang, "Browse...")).clicked() {
+                        if let Some(picked) = pick_image_file(doc_dir.as_deref()) {
+                            let display_src = format_image_src(&picked, doc_dir.as_deref());
+                            if state.image_alt.trim().is_empty() {
+                                if let Some(stem) = picked.file_stem().and_then(|s| s.to_str()) {
+                                    state.image_alt = stem.to_string();
+                                }
+                            }
+                            state.image_src = display_src;
+                        }
+                    }
+                    ui.label(RichText::new("Path / URL:").size(11.5).color(muted));
+                    let src_resp = ui.add(
+                        TextEdit::singleline(&mut state.image_src)
+                            .desired_width(240.0)
+                            .hint_text("/path/to/image.png or https://..."),
+                    );
+                    ui.label(RichText::new("Alt:").size(11.5).color(muted));
+                    ui.add(
+                        TextEdit::singleline(&mut state.image_alt)
+                            .desired_width(130.0)
+                            .hint_text("Caption"),
+                    );
+                    let submit = ui.button("Insert").clicked()
+                        || (src_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+                    if submit && !state.image_src.trim().is_empty() {
+                        let anchor = state
+                            .active_block
+                            .unwrap_or_else(|| state.blocks.len().saturating_sub(1));
+                        let img_block = WysiwygBlock::Image {
+                            alt: state.image_alt.trim().to_string(),
+                            src: state.image_src.trim().to_string(),
+                        };
+                        let img_idx = state.insert_block_after(anchor, img_block);
+                        // Add a paragraph right below the image if it's the last block so user can keep typing
+                        if img_idx + 1 == state.blocks.len() {
+                            state.blocks.push(WysiwygBlock::empty_paragraph());
+                        }
+                        state.active_block = Some(img_idx);
+                        state.pending_focus_block = None;
+                        state.show_image_popup = false;
+                        state.image_src.clear();
+                        state.image_alt.clear();
+                        dirty_structural = true;
+                    }
+                    if ui.small_button("×").clicked() {
+                        state.show_image_popup = false;
                     }
                 });
             });
@@ -641,8 +798,7 @@ pub fn render_wysiwyg_editor(
                                 let gutter_w = 52.0;
                                 let content_w = (page_w - gutter_w - 6.0).max(200.0);
 
-                                // Subtle highlight frame for active block
-                                let row_resp = ui.horizontal_top(|ui| {
+                                ui.horizontal_top(|ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
 
                                     // Left hover/active gutter (+, ↑, ↓, ×)
@@ -661,56 +817,89 @@ pub fn render_wysiwyg_editor(
                                         ui.allocate_new_ui(
                                             egui::UiBuilder::new().max_rect(gutter_rect),
                                             |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 1.0;
-                                                ui.spacing_mut().button_padding = vec2(2.5, 1.0);
-                                                if ui
-                                                    .small_button(
-                                                        RichText::new("+").size(11.0).color(muted),
-                                                    )
-                                                    .on_hover_text("Add block below")
-                                                    .clicked()
-                                                {
-                                                    commands.push(BlockCommand::InsertAfter(
-                                                        idx,
-                                                        WysiwygBlock::empty_paragraph(),
-                                                    ));
-                                                }
-                                                if idx > 0
-                                                    && ui
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 1.0;
+                                                    ui.spacing_mut().button_padding =
+                                                        vec2(2.5, 1.0);
+                                                    let plus_resp = ui
                                                         .small_button(
-                                                            RichText::new("↑")
-                                                                .size(10.5)
+                                                            RichText::new("+")
+                                                                .size(11.0)
                                                                 .color(muted),
                                                         )
-                                                        .on_hover_text("Move up")
-                                                        .clicked()
-                                                {
-                                                    commands.push(BlockCommand::MoveUp(idx));
-                                                }
-                                                if idx + 1 < block_count
-                                                    && ui
+                                                        .on_hover_text(
+                                                            "Add block below (right-click for menu)",
+                                                        );
+                                                    if plus_resp.clicked() {
+                                                        commands.push(BlockCommand::InsertAfter(
+                                                            idx,
+                                                            WysiwygBlock::empty_paragraph(),
+                                                        ));
+                                                    }
+                                                    plus_resp.context_menu(|ui| {
+                                                        if ui.button("Duplicate block").clicked() {
+                                                            commands.push(BlockCommand::Duplicate(
+                                                                idx,
+                                                            ));
+                                                            ui.close_menu();
+                                                        }
+                                                        if ui
+                                                            .button("Insert paragraph below")
+                                                            .clicked()
+                                                        {
+                                                            commands.push(
+                                                                BlockCommand::InsertAfter(
+                                                                    idx,
+                                                                    WysiwygBlock::empty_paragraph(),
+                                                                ),
+                                                            );
+                                                            ui.close_menu();
+                                                        }
+                                                        ui.separator();
+                                                        if ui.button("Delete block").clicked() {
+                                                            commands
+                                                                .push(BlockCommand::Delete(idx));
+                                                            ui.close_menu();
+                                                        }
+                                                    });
+                                                    if idx > 0
+                                                        && ui
+                                                            .small_button(
+                                                                RichText::new("↑")
+                                                                    .size(10.5)
+                                                                    .color(muted),
+                                                            )
+                                                            .on_hover_text("Move up")
+                                                            .clicked()
+                                                    {
+                                                        commands.push(BlockCommand::MoveUp(idx));
+                                                    }
+                                                    if idx + 1 < block_count
+                                                        && ui
+                                                            .small_button(
+                                                                RichText::new("↓")
+                                                                    .size(10.5)
+                                                                    .color(muted),
+                                                            )
+                                                            .on_hover_text("Move down")
+                                                            .clicked()
+                                                    {
+                                                        commands.push(BlockCommand::MoveDown(idx));
+                                                    }
+                                                    if ui
                                                         .small_button(
-                                                            RichText::new("↓")
-                                                                .size(10.5)
+                                                            RichText::new("×")
+                                                                .size(11.0)
                                                                 .color(muted),
                                                         )
-                                                        .on_hover_text("Move down")
+                                                        .on_hover_text("Delete block")
                                                         .clicked()
-                                                {
-                                                    commands.push(BlockCommand::MoveDown(idx));
-                                                }
-                                                if ui
-                                                    .small_button(
-                                                        RichText::new("×").size(11.0).color(muted),
-                                                    )
-                                                    .on_hover_text("Delete block")
-                                                    .clicked()
-                                                {
-                                                    commands.push(BlockCommand::Delete(idx));
-                                                }
-                                            });
-                                        });
+                                                    {
+                                                        commands.push(BlockCommand::Delete(idx));
+                                                    }
+                                                });
+                                            },
+                                        );
                                     }
 
                                     // Main block content column
@@ -720,22 +909,16 @@ pub fn render_wysiwyg_editor(
                                             ui,
                                             block_id,
                                             idx,
-                                            &mut state.blocks[idx],
+                                            state,
                                             is_active,
                                             want_focus,
                                             read_only,
-                                            state.zoom,
                                             base_sz,
                                             is_dark,
                                             theme,
                                             syntax,
                                             syn_theme,
-                                            &mut state.active_block,
-                                            &mut state.active_selection,
-                                            &mut state.pending_focus_block,
-                                            &mut state.pending_cursor_range,
-                                            &mut state.slash_menu_block,
-                                            &mut state.mermaid_edit_blocks,
+                                            doc_dir.as_deref(),
                                             &mut dirty_typing,
                                             &mut dirty_structural,
                                             &mut commands,
@@ -760,34 +943,12 @@ pub fn render_wysiwyg_editor(
                                         }
                                     });
                                 });
-
-                                // Context menu on right-click of any block
-                                row_resp.response.context_menu(|ui| {
-                                    if ui.button("Duplicate block").clicked() && !read_only {
-                                        commands.push(BlockCommand::Duplicate(idx));
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Insert paragraph below").clicked() && !read_only {
-                                        commands.push(BlockCommand::InsertAfter(
-                                            idx,
-                                            WysiwygBlock::empty_paragraph(),
-                                        ));
-                                        ui.close_menu();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Delete block").clicked() && !read_only {
-                                        commands.push(BlockCommand::Delete(idx));
-                                        ui.close_menu();
-                                    }
-                                });
                             }
 
                             // Clickable empty area at bottom of page (like Confluence / Notion)
                             ui.add_space(12.0);
-                            let (tail_rect, tail_resp) = ui.allocate_exact_size(
-                                vec2(page_w, 180.0),
-                                Sense::click(),
-                            );
+                            let (tail_rect, tail_resp) =
+                                ui.allocate_exact_size(vec2(page_w, 180.0), Sense::click());
                             if state.blocks.len() == 1
                                 && state.blocks[0].is_text_empty()
                                 && state.active_block.is_none()
@@ -820,7 +981,7 @@ pub fn render_wysiwyg_editor(
                 });
         });
 
-    // ---- 3. Execute deferred structural commands ----
+    // ---- 3. Execute deferred structural & navigation commands ----
     for cmd in commands {
         match cmd {
             BlockCommand::Focus(idx, sel) => {
@@ -830,13 +991,44 @@ pub fn render_wysiwyg_editor(
                     state.pending_cursor_range = Some(r);
                 }
             }
+            BlockCommand::MoveFocusPrev {
+                from_idx,
+                preferred_col,
+            } => {
+                if let Some(prev) = state.find_prev_editable(from_idx) {
+                    let target_text = state.blocks[prev].text_ref().unwrap_or("");
+                    let target_c = match preferred_col {
+                        Some(col) => last_line_col_char_idx(target_text, col),
+                        None => target_text.chars().count(),
+                    };
+                    state.active_block = Some(prev);
+                    state.pending_focus_block = Some(prev);
+                    state.pending_cursor_range = Some((target_c, target_c));
+                    state.slash_menu_block = None;
+                }
+            }
+            BlockCommand::MoveFocusNext {
+                from_idx,
+                preferred_col,
+            } => {
+                if let Some(next) = state.find_next_editable(from_idx) {
+                    let target_text = state.blocks[next].text_ref().unwrap_or("");
+                    let target_c = match preferred_col {
+                        Some(col) => first_line_col_char_idx(target_text, col),
+                        None => 0,
+                    };
+                    state.active_block = Some(next);
+                    state.pending_focus_block = Some(next);
+                    state.pending_cursor_range = Some((target_c, target_c));
+                    state.slash_menu_block = None;
+                }
+            }
             BlockCommand::InsertAfter(idx, block) => {
                 state.insert_block_after(idx, block);
                 dirty_structural = true;
             }
             BlockCommand::SplitBlock { idx, cursor_char } => {
                 if idx < state.blocks.len() {
-                    // Check if empty list/task/quote -> convert to paragraph instead of adding another list item
                     let is_empty_convertible = match &state.blocks[idx] {
                         WysiwygBlock::BulletItem { text, .. }
                         | WysiwygBlock::OrderedItem { text, .. }
@@ -966,9 +1158,10 @@ pub fn render_wysiwyg_editor(
                         t.clear();
                     }
                     state.active_block = Some(idx);
-                    state.convert_active_block(target);
+                    if state.convert_active_block(target) {
+                        dirty_structural = true;
+                    }
                     state.slash_menu_block = None;
-                    dirty_structural = true;
                 }
             }
         }
@@ -982,29 +1175,23 @@ pub fn render_wysiwyg_editor(
     action
 }
 
-// ---- Individual Block Renderer & In-Place Editor ----
+// ---- Individual Block Renderer & Always-Interactive Editor ----
 
 #[allow(clippy::too_many_arguments)]
 fn render_single_block(
     ui: &mut Ui,
     block_id: Id,
     idx: usize,
-    block: &mut WysiwygBlock,
+    state: &mut WysiwygState,
     is_active: bool,
     want_focus: bool,
     read_only: bool,
-    zoom: f32,
     base_sz: f32,
     is_dark: bool,
     theme: &NppTheme,
     syntax: &SyntaxEngine,
     syn_theme: &SynTheme,
-    active_block: &mut Option<usize>,
-    active_selection: &mut Option<(usize, usize)>,
-    pending_focus_block: &mut Option<usize>,
-    pending_cursor_range: &mut Option<(usize, usize)>,
-    slash_menu_block: &mut Option<usize>,
-    mermaid_edit_blocks: &mut BTreeSet<usize>,
+    doc_dir: Option<&Path>,
     dirty_typing: &mut bool,
     dirty_structural: &mut bool,
     commands: &mut Vec<BlockCommand>,
@@ -1013,6 +1200,124 @@ fn render_single_block(
     let accent = theme.tab_accent.to_color32();
     let border = theme.border_color.to_color32();
     let muted = theme.text_muted.to_color32();
+    let zoom = state.zoom;
+
+    // Handle Image block separately so we can access `state.get_or_load_image` cleanly
+    if matches!(state.blocks[idx], WysiwygBlock::Image { .. }) {
+        let (mut alt, mut src) = match &state.blocks[idx] {
+            WysiwygBlock::Image { alt, src } => (alt.clone(), src.clone()),
+            _ => unreachable!(),
+        };
+        let mut img_changed = false;
+        let max_w = ui.available_width().min(760.0);
+        let max_h = 460.0 * zoom;
+        let card_bg = if is_dark {
+            Color32::from_rgb(24, 26, 33)
+        } else {
+            Color32::from_rgb(246, 248, 252)
+        };
+
+        Frame::none()
+            .fill(card_bg)
+            .rounding(Rounding::same(6.0))
+            .stroke(Stroke::new(
+                if is_active { 1.4_f32 } else { 1.0_f32 },
+                if is_active { accent } else { border },
+            ))
+            .inner_margin(Margin::symmetric(10.0, 10.0))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width().min(420.0));
+                let cached = state.get_or_load_image(ui.ctx(), &src, doc_dir);
+                match cached {
+                    CachedImage::Loaded { texture, size } => {
+                        let mut disp = *size * zoom;
+                        if disp.x > max_w {
+                            let scale = max_w / disp.x;
+                            disp *= scale;
+                        }
+                        if disp.y > max_h {
+                            let scale = max_h / disp.y;
+                            disp *= scale;
+                        }
+                        let resp = ui.add(
+                            egui::Image::new((texture.id(), disp))
+                                .rounding(Rounding::same(4.0))
+                                .sense(Sense::click()),
+                        );
+                        if resp.clicked() {
+                            state.active_block = Some(idx);
+                        }
+                    }
+                    CachedImage::Failed(msg) => {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("🖼").size(18.0).color(accent));
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(if alt.is_empty() { "Image" } else { &alt })
+                                        .strong()
+                                        .size(13.0)
+                                        .color(fg),
+                                );
+                                ui.label(RichText::new(&src).size(11.5).color(accent));
+                                ui.label(RichText::new(msg).size(11.0).color(muted));
+                            });
+                        });
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if !read_only {
+                        let cap_resp = ui.add(
+                            TextEdit::singleline(&mut alt)
+                                .frame(false)
+                                .desired_width((max_w - 110.0).max(160.0))
+                                .font(FontId::proportional(12.0 * zoom))
+                                .text_color(muted)
+                                .hint_text("Image caption / alt text..."),
+                        );
+                        if cap_resp.gained_focus() {
+                            state.active_block = Some(idx);
+                        }
+                        if cap_resp.changed() {
+                            img_changed = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Change").clicked() {
+                                if let Some(picked) = pick_image_file(doc_dir) {
+                                    src = format_image_src(&picked, doc_dir);
+                                    if alt.trim().is_empty() {
+                                        if let Some(stem) =
+                                            picked.file_stem().and_then(|s| s.to_str())
+                                        {
+                                            alt = stem.to_string();
+                                        }
+                                    }
+                                    img_changed = true;
+                                }
+                            }
+                        });
+                    } else if !alt.is_empty() {
+                        ui.label(RichText::new(&alt).size(12.0 * zoom).color(muted));
+                    }
+                });
+            });
+
+        if img_changed {
+            state.blocks[idx] = WysiwygBlock::Image { alt, src };
+            *dirty_structural = true;
+        }
+        return;
+    }
+
+    let block = &mut state.blocks[idx];
+    let active_block = &mut state.active_block;
+    let active_selection = &mut state.active_selection;
+    let active_rcursor = &mut state.active_rcursor;
+    let pending_focus_block = &mut state.pending_focus_block;
+    let pending_cursor_range = &mut state.pending_cursor_range;
+    let slash_menu_block = &mut state.slash_menu_block;
+    let mermaid_edit_blocks = &mut state.mermaid_edit_blocks;
 
     match block {
         WysiwygBlock::Heading { level, text } => {
@@ -1026,34 +1331,32 @@ fn render_single_block(
             let heading_color = if *level <= 2 { accent } else { fg };
             ui.add_space(if *level == 1 { 10.0 } else { 6.0 } * zoom);
 
-            if is_active && !read_only {
-                let changed = render_inline_text_edit(
-                    ui,
-                    block_id,
-                    idx,
-                    text,
-                    FontId::proportional(sz),
-                    heading_color,
-                    true,
-                    false,
-                    "Heading...",
-                    want_focus,
-                    active_block,
-                    active_selection,
-                    pending_focus_block,
-                    pending_cursor_range,
-                    commands,
-                );
-                if changed {
-                    *dirty_typing = true;
-                }
-            } else {
-                let job = build_inline_layout_job(text, sz, true, false, heading_color, accent, is_dark);
-                let resp = ui.add(egui::Label::new(job).wrap().sense(Sense::click()));
-                if resp.clicked() {
-                    let end = text.chars().count();
-                    commands.push(BlockCommand::Focus(idx, Some((end, end))));
-                }
+            let changed = render_styled_text_edit(
+                ui,
+                block_id,
+                idx,
+                text,
+                sz,
+                true,
+                false,
+                heading_color,
+                accent,
+                muted,
+                is_dark,
+                true,
+                false,
+                read_only,
+                "Heading...",
+                want_focus,
+                active_block,
+                active_selection,
+                active_rcursor,
+                pending_focus_block,
+                pending_cursor_range,
+                commands,
+            );
+            if changed {
+                *dirty_typing = true;
             }
 
             if *level == 1 {
@@ -1067,58 +1370,47 @@ fn render_single_block(
         }
 
         WysiwygBlock::Paragraph { text } => {
-            if is_active && !read_only {
-                let changed = render_inline_text_edit(
-                    ui,
-                    block_id,
-                    idx,
-                    text,
-                    FontId::proportional(base_sz),
-                    fg,
-                    true,
-                    false,
-                    "Type '/' for commands...",
-                    want_focus,
-                    active_block,
-                    active_selection,
-                    pending_focus_block,
-                    pending_cursor_range,
-                    commands,
-                );
-                if changed {
-                    *dirty_typing = true;
-                    // Open/close slash command menu when paragraph starts with `/`
-                    if text.starts_with('/') && !text.contains(' ') && text.len() <= 20 {
-                        *slash_menu_block = Some(idx);
-                    } else if *slash_menu_block == Some(idx) {
-                        *slash_menu_block = None;
-                    }
-                    // Confluence-style Markdown auto-conversion rules
-                    if apply_markdown_input_rule(block) {
-                        *slash_menu_block = None;
-                        *dirty_structural = true;
-                        let new_len = block
-                            .text_ref()
-                            .map(|s| s.chars().count())
-                            .unwrap_or(0);
-                        *pending_focus_block = Some(idx);
-                        *pending_cursor_range = Some((new_len, new_len));
-                    }
-                }
-            } else {
-                if text.is_empty() {
-                    let (_, resp) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), base_sz + 6.0), Sense::click());
-                    if resp.clicked() {
-                        commands.push(BlockCommand::Focus(idx, Some((0, 0))));
-                    }
+            let changed = render_styled_text_edit(
+                ui,
+                block_id,
+                idx,
+                text,
+                base_sz,
+                false,
+                false,
+                fg,
+                accent,
+                muted,
+                is_dark,
+                true,
+                false,
+                read_only,
+                if is_active {
+                    "Type '/' for commands..."
                 } else {
-                    let job = build_inline_layout_job(text, base_sz, false, false, fg, accent, is_dark);
-                    let resp = ui.add(egui::Label::new(job).wrap().sense(Sense::click()));
-                    if resp.clicked() {
-                        let end = text.chars().count();
-                        commands.push(BlockCommand::Focus(idx, Some((end, end))));
-                    }
+                    ""
+                },
+                want_focus,
+                active_block,
+                active_selection,
+                active_rcursor,
+                pending_focus_block,
+                pending_cursor_range,
+                commands,
+            );
+            if changed {
+                *dirty_typing = true;
+                if text.starts_with('/') && !text.contains(' ') && text.len() <= 20 {
+                    *slash_menu_block = Some(idx);
+                } else if *slash_menu_block == Some(idx) {
+                    *slash_menu_block = None;
+                }
+                if apply_markdown_input_rule(block) {
+                    *slash_menu_block = None;
+                    *dirty_structural = true;
+                    let new_len = block.text_ref().map(|s| s.chars().count()).unwrap_or(0);
+                    *pending_focus_block = Some(idx);
+                    *pending_cursor_range = Some((new_len, new_len));
                 }
             }
         }
@@ -1138,34 +1430,32 @@ fn render_single_block(
                         .color(accent),
                 );
                 ui.add_space(4.0);
-                if is_active && !read_only {
-                    let changed = render_inline_text_edit(
-                        ui,
-                        block_id,
-                        idx,
-                        text,
-                        FontId::proportional(base_sz),
-                        fg,
-                        true,
-                        true,
-                        "List item...",
-                        want_focus,
-                        active_block,
-                        active_selection,
-                        pending_focus_block,
-                        pending_cursor_range,
-                        commands,
-                    );
-                    if changed {
-                        *dirty_typing = true;
-                    }
-                } else {
-                    let job = build_inline_layout_job(text, base_sz, false, false, fg, accent, is_dark);
-                    let resp = ui.add(egui::Label::new(job).wrap().sense(Sense::click()));
-                    if resp.clicked() {
-                        let end = text.chars().count();
-                        commands.push(BlockCommand::Focus(idx, Some((end, end))));
-                    }
+                let changed = render_styled_text_edit(
+                    ui,
+                    block_id,
+                    idx,
+                    text,
+                    base_sz,
+                    false,
+                    false,
+                    fg,
+                    accent,
+                    muted,
+                    is_dark,
+                    true,
+                    true,
+                    read_only,
+                    "List item...",
+                    want_focus,
+                    active_block,
+                    active_selection,
+                    active_rcursor,
+                    pending_focus_block,
+                    pending_cursor_range,
+                    commands,
+                );
+                if changed {
+                    *dirty_typing = true;
                 }
             });
         }
@@ -1184,34 +1474,32 @@ fn render_single_block(
                         .color(accent),
                 );
                 ui.add_space(3.0);
-                if is_active && !read_only {
-                    let changed = render_inline_text_edit(
-                        ui,
-                        block_id,
-                        idx,
-                        text,
-                        FontId::proportional(base_sz),
-                        fg,
-                        true,
-                        true,
-                        "Numbered item...",
-                        want_focus,
-                        active_block,
-                        active_selection,
-                        pending_focus_block,
-                        pending_cursor_range,
-                        commands,
-                    );
-                    if changed {
-                        *dirty_typing = true;
-                    }
-                } else {
-                    let job = build_inline_layout_job(text, base_sz, false, false, fg, accent, is_dark);
-                    let resp = ui.add(egui::Label::new(job).wrap().sense(Sense::click()));
-                    if resp.clicked() {
-                        let end = text.chars().count();
-                        commands.push(BlockCommand::Focus(idx, Some((end, end))));
-                    }
+                let changed = render_styled_text_edit(
+                    ui,
+                    block_id,
+                    idx,
+                    text,
+                    base_sz,
+                    false,
+                    false,
+                    fg,
+                    accent,
+                    muted,
+                    is_dark,
+                    true,
+                    true,
+                    read_only,
+                    "Numbered item...",
+                    want_focus,
+                    active_block,
+                    active_selection,
+                    active_rcursor,
+                    pending_focus_block,
+                    pending_cursor_range,
+                    commands,
+                );
+                if changed {
+                    *dirty_typing = true;
                 }
             });
         }
@@ -1229,42 +1517,32 @@ fn render_single_block(
                     *dirty_structural = true;
                 }
                 let text_color = if *checked { muted } else { fg };
-                if is_active && !read_only {
-                    let changed = render_inline_text_edit(
-                        ui,
-                        block_id,
-                        idx,
-                        text,
-                        FontId::proportional(base_sz),
-                        text_color,
-                        true,
-                        true,
-                        "Task item...",
-                        want_focus,
-                        active_block,
-                        active_selection,
-                        pending_focus_block,
-                        pending_cursor_range,
-                        commands,
-                    );
-                    if changed {
-                        *dirty_typing = true;
-                    }
-                } else {
-                    let job = build_inline_layout_job(
-                        text,
-                        base_sz,
-                        false,
-                        *checked,
-                        text_color,
-                        accent,
-                        is_dark,
-                    );
-                    let resp = ui.add(egui::Label::new(job).wrap().sense(Sense::click()));
-                    if resp.clicked() {
-                        let end = text.chars().count();
-                        commands.push(BlockCommand::Focus(idx, Some((end, end))));
-                    }
+                let changed = render_styled_text_edit(
+                    ui,
+                    block_id,
+                    idx,
+                    text,
+                    base_sz,
+                    false,
+                    *checked,
+                    text_color,
+                    accent,
+                    muted,
+                    is_dark,
+                    true,
+                    true,
+                    read_only,
+                    "Task item...",
+                    want_focus,
+                    active_block,
+                    active_selection,
+                    active_rcursor,
+                    pending_focus_block,
+                    pending_cursor_range,
+                    commands,
+                );
+                if changed {
+                    *dirty_typing = true;
                 }
             });
         }
@@ -1286,39 +1564,32 @@ fn render_single_block(
                 })
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    if is_active && !read_only {
-                        let changed = render_multiline_text_edit(
-                            ui,
-                            block_id,
-                            idx,
-                            text,
-                            FontId::proportional(base_sz),
-                            muted,
-                            "Quote...",
-                            want_focus,
-                            active_block,
-                            active_selection,
-                            pending_focus_block,
-                            pending_cursor_range,
-                        );
-                        if changed {
-                            *dirty_typing = true;
-                        }
-                    } else {
-                        let job = build_inline_layout_job(
-                            text,
-                            base_sz,
-                            false,
-                            false,
-                            muted,
-                            accent,
-                            is_dark,
-                        );
-                        let resp = ui.add(egui::Label::new(job).wrap().sense(Sense::click()));
-                        if resp.clicked() {
-                            let end = text.chars().count();
-                            commands.push(BlockCommand::Focus(idx, Some((end, end))));
-                        }
+                    let changed = render_styled_text_edit(
+                        ui,
+                        block_id,
+                        idx,
+                        text,
+                        base_sz,
+                        false,
+                        false,
+                        muted,
+                        accent,
+                        muted,
+                        is_dark,
+                        false,
+                        false,
+                        read_only,
+                        "Quote...",
+                        want_focus,
+                        active_block,
+                        active_selection,
+                        active_rcursor,
+                        pending_focus_block,
+                        pending_cursor_range,
+                        commands,
+                    );
+                    if changed {
+                        *dirty_typing = true;
                     }
                 });
             let r = frame_resp.response.rect;
@@ -1353,7 +1624,7 @@ fn render_single_block(
                                 .strong()
                                 .color(bar_col),
                         );
-                        if is_active && !read_only {
+                        if !read_only {
                             let resp = ui.add(
                                 TextEdit::singleline(title)
                                     .frame(false)
@@ -1362,79 +1633,68 @@ fn render_single_block(
                                     .text_color(bar_col)
                                     .hint_text(kind.label()),
                             );
+                            if resp.gained_focus() {
+                                *active_block = Some(idx);
+                            }
                             if resp.changed() {
                                 *dirty_typing = true;
                             }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                for &k in CalloutKind::all().iter().rev() {
-                                    let sel = *kind == k;
-                                    if ui
-                                        .selectable_label(
-                                            sel,
-                                            RichText::new(k.label()).size(10.5),
-                                        )
-                                        .clicked()
-                                    {
-                                        *kind = k;
-                                        *dirty_structural = true;
-                                    }
-                                }
-                            });
+                            if is_active {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        for &k in CalloutKind::all().iter().rev() {
+                                            let sel = *kind == k;
+                                            if ui
+                                                .selectable_label(
+                                                    sel,
+                                                    RichText::new(k.label()).size(10.5),
+                                                )
+                                                .clicked()
+                                            {
+                                                *kind = k;
+                                                *dirty_structural = true;
+                                            }
+                                        }
+                                    },
+                                );
+                            }
                         } else {
                             let hdr = if title.trim().is_empty() {
                                 kind.label()
                             } else {
                                 title.as_str()
                             };
-                            let resp = ui.add(
-                                egui::Label::new(
-                                    RichText::new(hdr)
-                                        .strong()
-                                        .size(base_sz)
-                                        .color(bar_col),
-                                )
-                                .sense(Sense::click()),
-                            );
-                            if resp.clicked() {
-                                let end = text.chars().count();
-                                commands.push(BlockCommand::Focus(idx, Some((end, end))));
-                            }
+                            ui.label(RichText::new(hdr).strong().size(base_sz).color(bar_col));
                         }
                     });
                     ui.add_space(4.0);
-                    if is_active && !read_only {
-                        let changed = render_multiline_text_edit(
-                            ui,
-                            block_id,
-                            idx,
-                            text,
-                            FontId::proportional(base_sz * 0.96),
-                            fg,
-                            "Panel content...",
-                            want_focus,
-                            active_block,
-                            active_selection,
-                            pending_focus_block,
-                            pending_cursor_range,
-                        );
-                        if changed {
-                            *dirty_typing = true;
-                        }
-                    } else if !text.is_empty() {
-                        let job = build_inline_layout_job(
-                            text,
-                            base_sz * 0.96,
-                            false,
-                            false,
-                            fg,
-                            accent,
-                            is_dark,
-                        );
-                        let resp = ui.add(egui::Label::new(job).wrap().sense(Sense::click()));
-                        if resp.clicked() {
-                            let end = text.chars().count();
-                            commands.push(BlockCommand::Focus(idx, Some((end, end))));
-                        }
+                    let changed = render_styled_text_edit(
+                        ui,
+                        block_id,
+                        idx,
+                        text,
+                        base_sz * 0.96,
+                        false,
+                        false,
+                        fg,
+                        accent,
+                        muted,
+                        is_dark,
+                        false,
+                        false,
+                        read_only,
+                        "Panel content...",
+                        want_focus,
+                        active_block,
+                        active_selection,
+                        active_rcursor,
+                        pending_focus_block,
+                        pending_cursor_range,
+                        commands,
+                    );
+                    if changed {
+                        *dirty_typing = true;
                     }
                 });
             let r = frame_resp.response.rect;
@@ -1533,37 +1793,37 @@ fn render_single_block(
                     if is_mermaid && !editing_mermaid {
                         let diagram = parse_mermaid(code);
                         render_mermaid_card(ui, &diagram, theme, zoom);
-                    } else if (is_active || editing_mermaid) && !read_only {
-                        let changed = render_multiline_text_edit(
+                    } else {
+                        let code_sz = 12.5 * zoom;
+                        let lang_for_hl = language.clone();
+                        let mut layouter = |ui: &Ui, s: &str, _wrap_width: f32| {
+                            let job = build_highlighted_code_job(
+                                s,
+                                &lang_for_hl,
+                                syntax,
+                                syn_theme,
+                                code_sz,
+                                fg,
+                            );
+                            ui.fonts(|f| f.layout_job(job))
+                        };
+                        let changed = render_code_text_edit(
                             ui,
                             block_id,
                             idx,
                             code,
-                            FontId::monospace(12.5 * zoom),
-                            fg,
-                            "Write code...",
+                            read_only,
                             want_focus,
+                            &mut layouter,
                             active_block,
                             active_selection,
+                            active_rcursor,
                             pending_focus_block,
                             pending_cursor_range,
+                            commands,
                         );
                         if changed {
                             *dirty_typing = true;
-                        }
-                    } else {
-                        let job = build_highlighted_code_job(
-                            code,
-                            language,
-                            syntax,
-                            syn_theme,
-                            12.5 * zoom,
-                            fg,
-                        );
-                        let resp = ui.add(egui::Label::new(job).sense(Sense::click()));
-                        if resp.clicked() {
-                            let end = code.chars().count();
-                            commands.push(BlockCommand::Focus(idx, Some((end, end))));
                         }
                     }
                 });
@@ -1675,7 +1935,6 @@ fn render_single_block(
                     }
                 });
 
-            // Confluence-style table controls (+ Row, + Col, - Row, - Col)
             if !read_only {
                 ui.add_space(3.0);
                 ui.horizontal(|ui| {
@@ -1708,6 +1967,8 @@ fn render_single_block(
             }
         }
 
+        WysiwygBlock::Image { .. } => unreachable!(),
+
         WysiwygBlock::Divider => {
             let (rect, resp) =
                 ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::click());
@@ -1724,30 +1985,33 @@ fn render_single_block(
     }
 }
 
-// ---- Reusable In-Place TextEdit Helpers ----
+// ---- Always-Interactive Live-Styled TextEdit & Arrow Navigation ----
 
 #[allow(clippy::too_many_arguments)]
-fn render_inline_text_edit(
+fn render_styled_text_edit(
     ui: &mut Ui,
     block_id: Id,
     idx: usize,
     text: &mut String,
-    font: FontId,
-    color: Color32,
+    font_size: f32,
+    force_bold: bool,
+    force_strike: bool,
+    base_color: Color32,
+    accent: Color32,
+    muted: Color32,
+    is_dark: bool,
     split_on_enter: bool,
     allow_tab_indent: bool,
+    read_only: bool,
     hint: &str,
     want_focus: bool,
     active_block: &mut Option<usize>,
     active_selection: &mut Option<(usize, usize)>,
+    active_rcursor: &mut Option<(usize, usize, usize, usize)>,
     pending_focus_block: &mut Option<usize>,
     pending_cursor_range: &mut Option<(usize, usize)>,
     commands: &mut Vec<BlockCommand>,
 ) -> bool {
-    // Capture Enter / Backspace / Tab before TextEdit consumes them when focused,
-    // but never steal keys while IME is actively composing (non-empty Preedit without
-    // Commit/Disabled), and defer computing the Enter split position until AFTER
-    // TextEdit::show() processes any same-frame IME Commit (e.g. macOS Korean IME).
     let is_focused_now = ui.memory(|m| m.has_focus(block_id));
     let mut enter_pressed = false;
     let mut backspace_at_zero = false;
@@ -1757,6 +2021,8 @@ fn render_inline_text_edit(
         let cur_cursor = egui::TextEdit::load_state(ui.ctx(), block_id)
             .and_then(|s| s.cursor.char_range())
             .map(|r| (r.primary.index, r.secondary.index));
+        let prev_rc = active_rcursor.filter(|(b, _, _, _)| *b == idx);
+        let text_len_chars = text.chars().count();
 
         ui.ctx().input_mut(|i| {
             let has_active_ime_preedit = i.events.iter().any(|ev| {
@@ -1769,22 +2035,62 @@ fn render_inline_text_edit(
             });
 
             if !has_active_ime_preedit {
-                if split_on_enter
-                    && !i.modifiers.shift
-                    && i.consume_key(Modifiers::NONE, Key::Enter)
-                {
-                    enter_pressed = true;
-                } else if i.key_pressed(Key::Backspace) {
-                    if let Some((a, b)) = cur_cursor {
-                        if a == 0 && b == 0 {
-                            i.consume_key(Modifiers::NONE, Key::Backspace);
-                            backspace_at_zero = true;
+                let no_mods =
+                    !i.modifiers.shift && !i.modifiers.command && !i.modifiers.alt && !i.modifiers.ctrl;
+
+                // Cross-block Up / Down / Left / Right arrow navigation
+                if no_mods {
+                    if let Some((_, row, total_rows, col)) = prev_rc {
+                        if row == 0 && i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                            commands.push(BlockCommand::MoveFocusPrev {
+                                from_idx: idx,
+                                preferred_col: Some(col),
+                            });
+                        } else if row + 1 >= total_rows
+                            && i.consume_key(Modifiers::NONE, Key::ArrowDown)
+                        {
+                            commands.push(BlockCommand::MoveFocusNext {
+                                from_idx: idx,
+                                preferred_col: Some(col),
+                            });
                         }
                     }
-                } else if allow_tab_indent && i.consume_key(Modifiers::SHIFT, Key::Tab) {
-                    tab_delta = -1;
-                } else if allow_tab_indent && i.consume_key(Modifiers::NONE, Key::Tab) {
-                    tab_delta = 1;
+                    if let Some((a, b)) = cur_cursor {
+                        if a == 0 && b == 0 && i.consume_key(Modifiers::NONE, Key::ArrowLeft) {
+                            commands.push(BlockCommand::MoveFocusPrev {
+                                from_idx: idx,
+                                preferred_col: None,
+                            });
+                        } else if a >= text_len_chars
+                            && b >= text_len_chars
+                            && i.consume_key(Modifiers::NONE, Key::ArrowRight)
+                        {
+                            commands.push(BlockCommand::MoveFocusNext {
+                                from_idx: idx,
+                                preferred_col: Some(0),
+                            });
+                        }
+                    }
+                }
+
+                if !read_only {
+                    if split_on_enter
+                        && !i.modifiers.shift
+                        && i.consume_key(Modifiers::NONE, Key::Enter)
+                    {
+                        enter_pressed = true;
+                    } else if i.key_pressed(Key::Backspace) {
+                        if let Some((a, b)) = cur_cursor {
+                            if a == 0 && b == 0 {
+                                i.consume_key(Modifiers::NONE, Key::Backspace);
+                                backspace_at_zero = true;
+                            }
+                        }
+                    } else if allow_tab_indent && i.consume_key(Modifiers::SHIFT, Key::Tab) {
+                        tab_delta = -1;
+                    } else if allow_tab_indent && i.consume_key(Modifiers::NONE, Key::Tab) {
+                        tab_delta = 1;
+                    }
                 }
             }
         });
@@ -1796,20 +2102,33 @@ fn render_inline_text_edit(
         }
     }
 
+    let mut layouter = |ui: &Ui, s: &str, wrap_width: f32| {
+        let mut job = build_live_markdown_job(
+            s,
+            font_size,
+            force_bold,
+            force_strike,
+            base_color,
+            accent,
+            muted,
+            is_dark,
+        );
+        job.wrap.max_width = wrap_width;
+        ui.fonts(|f| f.layout_job(job))
+    };
+
     let out = TextEdit::multiline(text)
         .id(block_id)
         .frame(false)
+        .interactive(!read_only)
         .desired_rows(1)
         .desired_width(ui.available_width())
-        .font(font)
-        .text_color(color)
+        .layouter(&mut layouter)
         .hint_text(hint)
         .show(ui);
 
     if enter_pressed {
-        // Use the post-TextEdit cursor range so any same-frame IME Commit
-        // (such as finalizing the last Hangul syllable on macOS) stays on
-        // the current line instead of being split onto the next block.
+        // Post-TextEdit cursor ensures same-frame Korean IME Commit stays on this line.
         let split_at = out
             .cursor_range
             .map(|r| r.primary.ccursor.index.max(r.secondary.ccursor.index))
@@ -1822,14 +2141,15 @@ fn render_inline_text_edit(
 
     if want_focus {
         out.response.request_focus();
+        out.response.scroll_to_me(None);
         *pending_focus_block = None;
         if let Some((start_c, end_c)) = pending_cursor_range.take() {
-            let mut state = out.state.clone();
-            state.cursor.set_char_range(Some(CCursorRange::two(
+            let mut te_state = out.state.clone();
+            te_state.cursor.set_char_range(Some(CCursorRange::two(
                 CCursor::new(start_c),
                 CCursor::new(end_c),
             )));
-            state.store(ui.ctx(), out.response.id);
+            te_state.store(ui.ctx(), out.response.id);
         }
     }
 
@@ -1837,6 +2157,8 @@ fn render_inline_text_edit(
         *active_block = Some(idx);
         if let Some(r) = out.cursor_range {
             *active_selection = Some((r.primary.ccursor.index, r.secondary.ccursor.index));
+            let total_rows = out.galley.rows.len().max(1);
+            *active_rcursor = Some((idx, r.primary.rcursor.row, total_rows, r.primary.rcursor.column));
         }
     }
 
@@ -1844,40 +2166,68 @@ fn render_inline_text_edit(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_multiline_text_edit(
+fn render_code_text_edit(
     ui: &mut Ui,
     block_id: Id,
     idx: usize,
-    text: &mut String,
-    font: FontId,
-    color: Color32,
-    hint: &str,
+    code: &mut String,
+    read_only: bool,
     want_focus: bool,
+    layouter: &mut dyn FnMut(&Ui, &str, f32) -> std::sync::Arc<egui::Galley>,
     active_block: &mut Option<usize>,
     active_selection: &mut Option<(usize, usize)>,
+    active_rcursor: &mut Option<(usize, usize, usize, usize)>,
     pending_focus_block: &mut Option<usize>,
     pending_cursor_range: &mut Option<(usize, usize)>,
+    commands: &mut Vec<BlockCommand>,
 ) -> bool {
-    let out = TextEdit::multiline(text)
+    let is_focused_now = ui.memory(|m| m.has_focus(block_id));
+    if is_focused_now {
+        let prev_rc = active_rcursor.filter(|(b, _, _, _)| *b == idx);
+        ui.ctx().input_mut(|i| {
+            let no_mods =
+                !i.modifiers.shift && !i.modifiers.command && !i.modifiers.alt && !i.modifiers.ctrl;
+            if no_mods {
+                if let Some((_, row, total_rows, col)) = prev_rc {
+                    if row == 0 && i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                        commands.push(BlockCommand::MoveFocusPrev {
+                            from_idx: idx,
+                            preferred_col: Some(col),
+                        });
+                    } else if row + 1 >= total_rows
+                        && i.consume_key(Modifiers::NONE, Key::ArrowDown)
+                    {
+                        commands.push(BlockCommand::MoveFocusNext {
+                            from_idx: idx,
+                            preferred_col: Some(col),
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    let out = TextEdit::multiline(code)
         .id(block_id)
         .frame(false)
+        .interactive(!read_only)
         .desired_rows(2)
         .desired_width(ui.available_width())
-        .font(font)
-        .text_color(color)
-        .hint_text(hint)
+        .layouter(layouter)
+        .hint_text("Write code...")
         .show(ui);
 
     if want_focus {
         out.response.request_focus();
+        out.response.scroll_to_me(None);
         *pending_focus_block = None;
         if let Some((start_c, end_c)) = pending_cursor_range.take() {
-            let mut state = out.state.clone();
-            state.cursor.set_char_range(Some(CCursorRange::two(
+            let mut te_state = out.state.clone();
+            te_state.cursor.set_char_range(Some(CCursorRange::two(
                 CCursor::new(start_c),
                 CCursor::new(end_c),
             )));
-            state.store(ui.ctx(), out.response.id);
+            te_state.store(ui.ctx(), out.response.id);
         }
     }
 
@@ -1885,6 +2235,8 @@ fn render_multiline_text_edit(
         *active_block = Some(idx);
         if let Some(r) = out.cursor_range {
             *active_selection = Some((r.primary.ccursor.index, r.secondary.ccursor.index));
+            let total_rows = out.galley.rows.len().max(1);
+            *active_rcursor = Some((idx, r.primary.rcursor.row, total_rows, r.primary.rcursor.column));
         }
     }
 
@@ -1921,6 +2273,7 @@ fn render_slash_command_menu(
         ("✎", "Note Panel", "note important callout panel", BlockConvertTarget::Callout(CalloutKind::Note)),
         ("</>", "Code Block", "code snippet", BlockConvertTarget::Code("")),
         ("⊞", "Table", "table grid", BlockConvertTarget::Table),
+        ("🖼", "Image", "image img photo picture", BlockConvertTarget::Image),
         ("◇", "Mermaid Diagram", "mermaid diagram chart", BlockConvertTarget::Mermaid),
         ("―", "Divider", "divider hr line", BlockConvertTarget::Divider),
     ];
@@ -1959,14 +2312,9 @@ fn render_slash_command_menu(
                 });
             });
             ui.separator();
-            for (icon, name, _, target) in filtered.iter().take(8) {
+            for (icon, name, _, target) in filtered.iter().take(9) {
                 let row = ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(*icon)
-                            .strong()
-                            .size(12.0)
-                            .color(accent),
-                    );
+                    ui.label(RichText::new(*icon).strong().size(12.0).color(accent));
                     ui.add_space(6.0);
                     ui.label(RichText::new(*name).size(12.5).color(fg));
                 });
@@ -1985,37 +2333,37 @@ fn render_slash_command_menu(
         });
 }
 
-// ---- Rich Inline & Code LayoutJob Builders ----
+// ---- 1:1 Live Markdown Layouter (preserves exact char offsets for selection & IME) ----
 
-fn build_inline_layout_job(
+#[allow(clippy::too_many_arguments)]
+fn build_live_markdown_job(
     text: &str,
     font_size: f32,
     force_bold: bool,
     force_strike: bool,
     base_color: Color32,
     accent: Color32,
+    muted: Color32,
     is_dark: bool,
 ) -> LayoutJob {
     let mut job = LayoutJob::default();
-    let spans = parse_inline_spans(text);
-    if spans.is_empty() {
-        job.append(
-            text,
-            0.0,
-            TextFormat {
-                font_id: FontId::proportional(font_size),
-                color: base_color,
-                strikethrough: if force_strike {
-                    Stroke::new(1.2_f32, base_color)
-                } else {
-                    Stroke::NONE
-                },
-                ..Default::default()
-            },
-        );
-        return job;
-    }
+    let base_font = FontId::proportional(font_size);
+    let code_font = FontId::new(font_size * 0.88, FontFamily::Monospace);
 
+    let bold_color = if is_dark {
+        Color32::from_rgb(
+            base_color.r().saturating_add(24),
+            base_color.g().saturating_add(24),
+            base_color.b().saturating_add(24),
+        )
+    } else {
+        Color32::from_rgb(
+            base_color.r().saturating_sub(26),
+            base_color.g().saturating_sub(26),
+            base_color.b().saturating_sub(26),
+        )
+    };
+    let syntax_color = Color32::from_rgba_unmultiplied(muted.r(), muted.g(), muted.b(), 125);
     let code_bg = if is_dark {
         Color32::from_rgba_unmultiplied(255, 255, 255, 22)
     } else {
@@ -2027,47 +2375,245 @@ fn build_inline_layout_job(
         Color32::from_rgb(196, 45, 76)
     };
 
-    for sp in spans {
-        let mut fmt = TextFormat::default();
-        if sp.code {
-            fmt.font_id = FontId::new(font_size * 0.88, FontFamily::Monospace);
-            fmt.color = code_fg;
-            fmt.background = code_bg;
+    let make_base_fmt = || TextFormat {
+        font_id: base_font.clone(),
+        color: if force_bold { bold_color } else { base_color },
+        strikethrough: if force_strike {
+            Stroke::new(1.2_f32, base_color)
         } else {
-            fmt.font_id = FontId::proportional(font_size);
-            fmt.color = if sp.link.is_some() { accent } else { base_color };
+            Stroke::NONE
+        },
+        ..Default::default()
+    };
+
+    let bytes = text.as_bytes();
+    let len = text.len();
+    let mut i = 0;
+
+    while i < len {
+        // 1. Inline code: `...`
+        if bytes[i] == b'`' {
+            if let Some(rel_end) = text[i + 1..].find('`') {
+                let end = i + 1 + rel_end;
+                job.append(
+                    "`",
+                    0.0,
+                    TextFormat {
+                        font_id: code_font.clone(),
+                        color: syntax_color,
+                        background: code_bg,
+                        ..Default::default()
+                    },
+                );
+                if end > i + 1 {
+                    job.append(
+                        &text[i + 1..end],
+                        0.0,
+                        TextFormat {
+                            font_id: code_font.clone(),
+                            color: code_fg,
+                            background: code_bg,
+                            strikethrough: if force_strike {
+                                Stroke::new(1.2_f32, code_fg)
+                            } else {
+                                Stroke::NONE
+                            },
+                            ..Default::default()
+                        },
+                    );
+                }
+                job.append(
+                    "`",
+                    0.0,
+                    TextFormat {
+                        font_id: code_font.clone(),
+                        color: syntax_color,
+                        background: code_bg,
+                        ..Default::default()
+                    },
+                );
+                i = end + 1;
+                continue;
+            }
         }
-        if sp.italic {
-            fmt.italics = true;
+
+        // 2. Bold: **...**
+        if text[i..].starts_with("**") {
+            if let Some(rel_end) = text[i + 2..].find("**") {
+                if rel_end > 0 {
+                    let end = i + 2 + rel_end;
+                    job.append(
+                        "**",
+                        0.0,
+                        TextFormat {
+                            font_id: base_font.clone(),
+                            color: syntax_color,
+                            ..Default::default()
+                        },
+                    );
+                    job.append(
+                        &text[i + 2..end],
+                        0.0,
+                        TextFormat {
+                            font_id: FontId::proportional(font_size * 1.02),
+                            color: bold_color,
+                            strikethrough: if force_strike {
+                                Stroke::new(1.2_f32, bold_color)
+                            } else {
+                                Stroke::NONE
+                            },
+                            ..Default::default()
+                        },
+                    );
+                    job.append(
+                        "**",
+                        0.0,
+                        TextFormat {
+                            font_id: base_font.clone(),
+                            color: syntax_color,
+                            ..Default::default()
+                        },
+                    );
+                    i = end + 2;
+                    continue;
+                }
+            }
         }
-        if sp.bold || force_bold {
-            // Simulate bold slightly brighter/larger in proportional font
-            fmt.color = if sp.link.is_some() {
-                accent
-            } else if sp.code {
-                code_fg
-            } else if is_dark {
-                Color32::from_rgb(
-                    base_color.r().saturating_add(22),
-                    base_color.g().saturating_add(22),
-                    base_color.b().saturating_add(22),
-                )
-            } else {
-                Color32::from_rgb(
-                    base_color.r().saturating_sub(24),
-                    base_color.g().saturating_sub(24),
-                    base_color.b().saturating_sub(24),
-                )
-            };
+
+        // 3. Strikethrough: ~~...~~
+        if text[i..].starts_with("~~") {
+            if let Some(rel_end) = text[i + 2..].find("~~") {
+                if rel_end > 0 {
+                    let end = i + 2 + rel_end;
+                    job.append(
+                        "~~",
+                        0.0,
+                        TextFormat {
+                            font_id: base_font.clone(),
+                            color: syntax_color,
+                            ..Default::default()
+                        },
+                    );
+                    job.append(
+                        &text[i + 2..end],
+                        0.0,
+                        TextFormat {
+                            font_id: base_font.clone(),
+                            color: muted,
+                            strikethrough: Stroke::new(1.2_f32, muted),
+                            ..Default::default()
+                        },
+                    );
+                    job.append(
+                        "~~",
+                        0.0,
+                        TextFormat {
+                            font_id: base_font.clone(),
+                            color: syntax_color,
+                            ..Default::default()
+                        },
+                    );
+                    i = end + 2;
+                    continue;
+                }
+            }
         }
-        if sp.strike || force_strike {
-            fmt.strikethrough = Stroke::new(1.2_f32, fmt.color);
+
+        // 4. Italic: *...*
+        if bytes[i] == b'*' && !text[i..].starts_with("**") {
+            if let Some(rel_end) = text[i + 1..].find('*') {
+                if rel_end > 0 {
+                    let end = i + 1 + rel_end;
+                    job.append(
+                        "*",
+                        0.0,
+                        TextFormat {
+                            font_id: base_font.clone(),
+                            color: syntax_color,
+                            ..Default::default()
+                        },
+                    );
+                    job.append(
+                        &text[i + 1..end],
+                        0.0,
+                        TextFormat {
+                            font_id: base_font.clone(),
+                            color: base_color,
+                            italics: true,
+                            strikethrough: if force_strike {
+                                Stroke::new(1.2_f32, base_color)
+                            } else {
+                                Stroke::NONE
+                            },
+                            ..Default::default()
+                        },
+                    );
+                    job.append(
+                        "*",
+                        0.0,
+                        TextFormat {
+                            font_id: base_font.clone(),
+                            color: syntax_color,
+                            ..Default::default()
+                        },
+                    );
+                    i = end + 1;
+                    continue;
+                }
+            }
         }
-        if sp.link.is_some() {
-            fmt.underline = Stroke::new(1.0_f32, accent);
+
+        // 5. Link: [label](url)
+        if bytes[i] == b'[' {
+            if let Some(rel_mid) = text[i + 1..].find("](") {
+                let mid = i + 1 + rel_mid;
+                if let Some(rel_end) = text[mid + 2..].find(')') {
+                    let end = mid + 2 + rel_end;
+                    job.append(
+                        "[",
+                        0.0,
+                        TextFormat {
+                            font_id: base_font.clone(),
+                            color: syntax_color,
+                            ..Default::default()
+                        },
+                    );
+                    job.append(
+                        &text[i + 1..mid],
+                        0.0,
+                        TextFormat {
+                            font_id: base_font.clone(),
+                            color: accent,
+                            underline: Stroke::new(1.0_f32, accent),
+                            ..Default::default()
+                        },
+                    );
+                    job.append(
+                        &text[mid..=end],
+                        0.0,
+                        TextFormat {
+                            font_id: FontId::proportional(font_size * 0.85),
+                            color: syntax_color,
+                            ..Default::default()
+                        },
+                    );
+                    i = end + 1;
+                    continue;
+                }
+            }
         }
-        job.append(&sp.text, 0.0, fmt);
+
+        // Regular UTF-8 run until next potential delimiter
+        let start = i;
+        let ch = text[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+        while i < len && !matches!(bytes[i], b'`' | b'*' | b'~' | b'[') {
+            let next_ch = text[i..].chars().next().unwrap();
+            i += next_ch.len_utf8();
+        }
+        job.append(&text[start..i], 0.0, make_base_fmt());
     }
+
     job
 }
 
@@ -2090,7 +2636,7 @@ fn build_highlighted_code_job(
             .unwrap_or_else(|| syntax.syntax_set.find_syntax_plain_text())
     };
     let mut h = syntect::easy::HighlightLines::new(syn_ref, syn_theme);
-    for (li, line) in code.lines().enumerate() {
+    for (li, line) in code.split('\n').enumerate() {
         if li > 0 {
             job.append(
                 "\n",
@@ -2131,23 +2677,75 @@ fn build_highlighted_code_job(
             );
         }
     }
-    if code.is_empty() {
-        job.append(
-            "// Click to edit code...",
-            0.0,
-            TextFormat {
-                font_id: font,
-                color: Color32::from_rgba_unmultiplied(
-                    fallback_fg.r(),
-                    fallback_fg.g(),
-                    fallback_fg.b(),
-                    110,
-                ),
-                ..Default::default()
-            },
-        );
-    }
     job
+}
+
+// ---- Image Helpers ----
+
+fn pick_image_file(doc_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut dlg = rfd::FileDialog::new()
+        .add_filter("Images", &["png", "jpg", "jpeg", "tiff", "tif"]);
+    if let Some(dir) = doc_dir {
+        dlg = dlg.set_directory(dir);
+    }
+    dlg.pick_file()
+}
+
+fn format_image_src(picked: &Path, doc_dir: Option<&Path>) -> String {
+    if let Some(dir) = doc_dir {
+        if let Ok(rel) = picked.strip_prefix(dir) {
+            return rel.display().to_string();
+        }
+    }
+    picked.display().to_string()
+}
+
+fn resolve_image_path(src: &str, doc_dir: Option<&Path>) -> Option<PathBuf> {
+    let p = PathBuf::from(src);
+    if p.is_absolute() && p.is_file() {
+        return Some(p);
+    }
+    if let Some(dir) = doc_dir {
+        let joined = dir.join(src);
+        if joined.is_file() {
+            return Some(joined);
+        }
+    }
+    if p.is_file() {
+        return Some(p);
+    }
+    None
+}
+
+fn load_image_texture(
+    ctx: &egui::Context,
+    path: &Path,
+    name: &str,
+) -> Result<(TextureHandle, Vec2), String> {
+    let dyn_img = image::open(path).map_err(|e| format!("Failed to load image: {}", e))?;
+    let rgba = dyn_img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let color_img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
+    let tex = ctx.load_texture(name, color_img, TextureOptions::LINEAR);
+    Ok((tex, vec2(w as f32, h as f32)))
+}
+
+// ---- Navigation & Styling Helpers ----
+
+fn first_line_col_char_idx(s: &str, col: usize) -> usize {
+    let first_line = s.split('\n').next().unwrap_or("");
+    col.min(first_line.chars().count())
+}
+
+fn last_line_col_char_idx(s: &str, col: usize) -> usize {
+    let total = s.chars().count();
+    if let Some(last_nl_byte) = s.rfind('\n') {
+        let line_start_chars = s[..=last_nl_byte].chars().count();
+        let last_line_chars = total - line_start_chars;
+        line_start_chars + col.min(last_line_chars)
+    } else {
+        col.min(total)
+    }
 }
 
 fn callout_colors(kind: CalloutKind, is_dark: bool) -> (Color32, Color32) {

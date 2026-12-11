@@ -1443,6 +1443,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -3058,6 +3060,7 @@ dependencies = [
  "encoding_rs",
  "globset",
  "hex",
+ "image",
  "md-5",
  "pulldown-cmark",
  "quick-xml 0.37.5",
