@@ -51,4 +51,13 @@ pub const PHRASES_APP: &[Phrase] = &[
     ("Save", "저장", "保存", "保存"),
     ("Remove Empty Lines in Selection", "선택 영역 빈 줄 제거", "選択範囲の空行を削除", "移除选中区域的空行"),
     ("Check for Updates...", "업데이트 확인...", "アップデートを確認...", "检查更新..."),
+    ("Inline Code", "인라인 코드", "インラインコード", "行内代码"),
+    ("Bullet List", "글머리 기호 목록", "箇条書きリスト", "无序列表"),
+    ("Numbered List", "번호 매기기 목록", "番号付きリスト", "有序列表"),
+    ("Task List", "할 일 체크리스트", "タスクリスト", "任务列表"),
+    ("Insert Table", "표 삽입", "表を挿入", "插入表格"),
+    ("Insert Code Block", "코드 블록 삽입", "コードブロックを挿入", "插入代码块"),
+    ("Source", "소스", "ソース", "源码"),
+    ("Switch to Markdown Source", "마크다운 소스 편집기로 전환", "Markdown ソース編集に切替", "切换到 Markdown 源码编辑"),
+    ("Type '/' for commands, or start writing Markdown...", "'/'를 입력해 블록을 추가하거나 마크다운을 작성하세요...", "'/' でブロック挿入、または Markdown を入力...", "输入 '/' 插入块，或开始编写 Markdown..."),
 ];

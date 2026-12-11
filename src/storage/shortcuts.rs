@@ -52,6 +52,7 @@ pub enum ShortcutAction {
     ZoomReset,
     SplitView,
     MarkdownPreview,
+    MarkdownWysiwyg,
     // Tools / Macro / Settings
     CompareDiff,
     MacroToggleRecord,
@@ -116,6 +117,7 @@ impl ShortcutAction {
             ZoomReset,
             SplitView,
             MarkdownPreview,
+            MarkdownWysiwyg,
             CompareDiff,
             MacroToggleRecord,
             MacroPlayback,
@@ -140,7 +142,7 @@ impl ShortcutAction {
             | NextBookmark | PrevBookmark => {
                 ShortcutCategory::Search
             }
-            WordWrap | ZoomIn | ZoomOut | ZoomReset | SplitView | MarkdownPreview => {
+            WordWrap | ZoomIn | ZoomOut | ZoomReset | SplitView | MarkdownPreview | MarkdownWysiwyg => {
                 ShortcutCategory::View
             }
             CompareDiff | MacroToggleRecord | MacroPlayback | RunCommand | Preferences
@@ -192,6 +194,7 @@ impl ShortcutAction {
             ZoomReset => "Reset Zoom",
             SplitView => "Toggle Split / Clone View",
             MarkdownPreview => "Markdown / Mermaid Preview",
+            MarkdownWysiwyg => "Markdown WYSIWYG Editor",
             CompareDiff => "Compare / Diff Tool",
             MacroToggleRecord => "Start / Stop Macro Recording",
             MacroPlayback => "Playback Macro",
@@ -246,6 +249,7 @@ impl ShortcutAction {
             ZoomReset => "기본 배율 복원",
             SplitView => "문서 분할 / 복제 보기",
             MarkdownPreview => "마크다운 / Mermaid 미리보기",
+            MarkdownWysiwyg => "마크다운 WYSIWYG 에디터",
             CompareDiff => "문서 비교 / Diff",
             MacroToggleRecord => "매크로 녹화 시작 / 중지",
             MacroPlayback => "매크로 재생",
@@ -392,6 +396,7 @@ impl Default for ShortcutMap {
             (ZoomReset, KeyChord::new(true, false, false, false, "Num0")),
             (SplitView, KeyChord::new(true, false, false, false, "Backslash")),
             (MarkdownPreview, KeyChord::new(true, true, false, false, "M")),
+            (MarkdownWysiwyg, KeyChord::new(true, true, false, false, "E")),
             (CompareDiff, KeyChord::new(false, false, true, false, "D")),
             (MacroToggleRecord, KeyChord::new(true, true, false, false, "R")),
             (MacroPlayback, KeyChord::new(true, true, false, false, "P")),

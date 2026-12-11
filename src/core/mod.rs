@@ -5,3 +5,4 @@ pub mod mermaid;
 pub mod search;
 pub mod tools;
 pub mod updater;
+pub mod wysiwyg;

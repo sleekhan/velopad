@@ -21,6 +21,7 @@ pub enum IconKind {
     SplitView,
     CompareDiff,
     MarkdownPreview,
+    Wysiwyg,
     FolderTree,
     FunctionList,
     Minimap,
@@ -287,6 +288,18 @@ pub fn paint_icon(p: &Painter, r: Rect, kind: IconKind, fg: Color32, accent: Col
             p.add(egui::Shape::line(top_arc, s));
             p.add(egui::Shape::line(bot_arc, s));
             p.circle_filled(r.center(), w * 0.16, accent);
+        }
+        IconKind::Wysiwyg => {
+            // Confluence-style rich document page with heading bar + lines + accent pen
+            let page = Rect::from_min_max(pos2(l + w * 0.14, t + h * 0.10), pos2(l + w * 0.86, t + h * 0.90));
+            p.rect_stroke(page, 1.8, s);
+            // Bold heading bar
+            p.line_segment([pos2(l + w * 0.26, t + h * 0.30), pos2(l + w * 0.64, t + h * 0.30)], Stroke::new(2.0_f32, accent));
+            // Body lines
+            p.line_segment([pos2(l + w * 0.26, t + h * 0.50), pos2(l + w * 0.74, t + h * 0.50)], s_thin);
+            p.line_segment([pos2(l + w * 0.26, t + h * 0.66), pos2(l + w * 0.58, t + h * 0.66)], s_thin);
+            // Small check/accent dot bottom-right
+            p.circle_filled(pos2(l + w * 0.72, t + h * 0.72), w * 0.09, accent);
         }
         IconKind::FolderTree => {
             let box_r = Rect::from_min_max(pos2(l + w * 0.10, t + h * 0.14), pos2(l + w * 0.90, t + h * 0.86));

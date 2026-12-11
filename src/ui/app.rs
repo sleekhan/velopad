@@ -29,6 +29,7 @@ use crate::ui::fonts::configure_fonts;
 use crate::ui::icons::{paint_icon, toolbar_icon_btn, IconKind};
 use crate::ui::panels as ui_panels;
 use crate::ui::preview::{export_markdown_mermaid_html, render_markdown_mermaid_pane};
+use crate::ui::wysiwyg::{render_wysiwyg_editor, WysiwygState};
 use std::sync::mpsc::{self, Receiver};
 use chrono::Local;
 use egui::text::{CCursor, CCursorRange};
@@ -102,6 +103,8 @@ pub struct VeloPadApp {
     pub show_preferences_dialog: bool,
     pub show_about_dialog: bool,
     pub show_markdown_preview: bool,
+    pub show_wysiwyg: bool,
+    pub wysiwyg: WysiwygState,
     pub preview_zoom: f32,
     pub preview_split_ratio: f32,
     pub left_panel_width: f32,
@@ -231,6 +234,8 @@ impl VeloPadApp {
             show_preferences_dialog: false,
             show_about_dialog: false,
             show_markdown_preview: false,
+            show_wysiwyg: false,
+            wysiwyg: WysiwygState::default(),
             preview_zoom: 1.0,
             preview_split_ratio: 0.5,
             left_panel_width: 235.0,
@@ -1977,7 +1982,23 @@ impl VeloPadApp {
                 self.show_goto_dialog = true;
             }
             MatchingBrace => {
-                self.active_doc_mut().goto_matching_brace(false);
+                if self.show_wysiwyg {
+                    let is_sec = self.focus_secondary && !self.secondary_docs.is_empty();
+                    let (doc_id, clone_group, new_text) = {
+                        let doc = if is_sec {
+                            &mut self.secondary_docs[self.active_secondary]
+                        } else {
+                            &mut self.primary_docs[self.active_primary]
+                        };
+                        self.wysiwyg.trigger_bold(doc);
+                        (doc.id, doc.clone_group, doc.text.clone())
+                    };
+                    self.backup_dirty = true;
+                    self.last_edit_at = Some(Instant::now());
+                    self.sync_cloned_document(doc_id, clone_group, &new_text);
+                } else {
+                    self.active_doc_mut().goto_matching_brace(false);
+                }
             }
             GotoDefinition => self.goto_symbol_definition(),
             FindReferences => self.find_symbol_references(),
@@ -2000,7 +2021,18 @@ impl VeloPadApp {
                     self.move_to_other_view(true);
                 }
             }
-            MarkdownPreview => self.show_markdown_preview = !self.show_markdown_preview,
+            MarkdownPreview => {
+                self.show_markdown_preview = !self.show_markdown_preview;
+                if self.show_markdown_preview {
+                    self.show_wysiwyg = false;
+                }
+            }
+            MarkdownWysiwyg => {
+                self.show_wysiwyg = !self.show_wysiwyg;
+                if self.show_wysiwyg {
+                    self.show_markdown_preview = false;
+                }
+            }
             CompareDiff => self.show_compare_window = !self.show_compare_window,
             MacroToggleRecord => {
                 if self.macro_engine.recording {
@@ -2657,7 +2689,16 @@ impl VeloPadApp {
                         ui.checkbox(&mut self.settings.show_doc_list_panel, t.view_doc_list);
                         ui.checkbox(&mut self.settings.show_function_list, t.view_func_list);
                         ui.checkbox(&mut self.settings.show_minimap, t.view_minimap);
-                        ui.checkbox(&mut self.show_markdown_preview, t.view_md_preview);
+                        if ui.checkbox(&mut self.show_markdown_preview, t.view_md_preview).changed()
+                            && self.show_markdown_preview
+                        {
+                            self.show_wysiwyg = false;
+                        }
+                        if ui.checkbox(&mut self.show_wysiwyg, t.view_md_wysiwyg).changed()
+                            && self.show_wysiwyg
+                        {
+                            self.show_markdown_preview = false;
+                        }
                         ui.checkbox(&mut self.settings.show_clipboard_panel, t.view_clipboard_panel);
                         ui.checkbox(&mut self.settings.show_ascii_panel, t.view_ascii_panel);
                         ui.checkbox(&mut self.settings.show_toolbar, t.view_toolbar);
@@ -3121,6 +3162,15 @@ impl VeloPadApp {
                     }
                     if toolbar_icon_btn(ui, IconKind::MarkdownPreview, self.show_markdown_preview, accent, fg, tr.view_md_preview).clicked() {
                         self.show_markdown_preview = !self.show_markdown_preview;
+                        if self.show_markdown_preview {
+                            self.show_wysiwyg = false;
+                        }
+                    }
+                    if toolbar_icon_btn(ui, IconKind::Wysiwyg, self.show_wysiwyg, accent, fg, tr.view_md_wysiwyg).clicked() {
+                        self.show_wysiwyg = !self.show_wysiwyg;
+                        if self.show_wysiwyg {
+                            self.show_markdown_preview = false;
+                        }
                     }
                     toolbar_sep(ui, border);
 
@@ -3733,6 +3783,44 @@ impl VeloPadApp {
         } else {
             self.primary_docs[doc_idx].is_large_file()
         };
+        if self.show_wysiwyg && !is_secondary && !is_large {
+            let ui_lang = self.ui_lang();
+            let doc_id = self.primary_docs[doc_idx].id;
+            let doc_title = self.primary_docs[doc_idx].title.clone();
+            let act = render_wysiwyg_editor(
+                ui,
+                &mut self.primary_docs[doc_idx],
+                &mut self.wysiwyg,
+                &theme,
+                &self.syntax,
+                &self.cached_syn_theme,
+                ui_lang,
+            );
+            if act.modified {
+                self.backup_dirty = true;
+                self.last_edit_at = Some(Instant::now());
+                let clone_group = self.primary_docs[doc_idx].clone_group;
+                let new_text = self.primary_docs[doc_idx].text.clone();
+                self.sync_cloned_document(doc_id, clone_group, &new_text);
+            }
+            if act.switch_to_source {
+                self.show_wysiwyg = false;
+                self.pending_editor_focus = true;
+            }
+            if act.export_html {
+                let src_text = self.primary_docs[doc_idx].text.clone();
+                let html = export_markdown_mermaid_html(&src_text, &doc_title, &theme);
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_file_name(format!("{}.preview.html", doc_title))
+                    .save_file()
+                {
+                    if std::fs::write(&p, html).is_ok() {
+                        self.status_message = format!("Exported HTML to {}", p.display());
+                    }
+                }
+            }
+            return;
+        }
         if is_large {
             self.render_large_file_pane(ui, is_secondary, doc_idx, &theme, border, accent);
             return;
@@ -4882,7 +4970,18 @@ impl VeloPadApp {
                     self.active_doc_mut().goto_matching_brace(false);
                 }
                 "col_editor" => self.show_column_editor = true,
-                "md_preview" => self.show_markdown_preview = !self.show_markdown_preview,
+                "md_preview" => {
+                    self.show_markdown_preview = !self.show_markdown_preview;
+                    if self.show_markdown_preview {
+                        self.show_wysiwyg = false;
+                    }
+                }
+                "md_wysiwyg" => {
+                    self.show_wysiwyg = !self.show_wysiwyg;
+                    if self.show_wysiwyg {
+                        self.show_markdown_preview = false;
+                    }
+                }
                 "word_wrap" => self.settings.word_wrap = !self.settings.word_wrap,
                 "read_only" => {
                     let d = self.active_doc_mut();
