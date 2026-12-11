@@ -4685,9 +4685,11 @@ impl VeloPadApp {
 
                 let syntax = &self.syntax;
                 let syn_theme = &self.cached_syn_theme;
+                let is_active_pane = self.panes[pane_pos].id == self.active_pane_id;
                 let doc = &mut self.panes[pane_pos].docs[doc_idx];
 
                 // Apply pending programmatic cursor/selection jump into egui's TextEditState BEFORE rendering!
+                let had_pending_cursor_sync = doc.pending_cursor_sync;
                 if doc.pending_cursor_sync {
                     if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), edit_id) {
                         let range = if let Some((a, b)) = doc.selection_chars {
@@ -4767,6 +4769,37 @@ impl VeloPadApp {
                         }
                         preserved_rc_selection = true;
                         ui.ctx().request_repaint();
+                    }
+                }
+
+                // egui's TextEdit only draws its selection highlight while focused.
+                // Keep the active selection visibly highlighted whenever focus moves to
+                // the menu bar, toolbar, or side panels so selecting a menu never hides it.
+                if !output.response.has_focus() {
+                    if let Some((sa, sb)) = doc.selection_chars {
+                        if sa < sb {
+                            let sel_bg = theme.selection_bg.to_color32();
+                            let hl = Color32::from_rgba_unmultiplied(
+                                sel_bg.r(),
+                                sel_bg.g(),
+                                sel_bg.b(),
+                                if theme.is_dark { 115 } else { 105 },
+                            );
+                            crate::ui::wysiwyg::paint_galley_selection_range(
+                                ui.painter(),
+                                output.galley_pos,
+                                &output.galley,
+                                sa,
+                                sb,
+                                hl,
+                            );
+                        }
+                    }
+                    if had_pending_cursor_sync
+                        && is_active_pane
+                        && ui.ctx().memory(|m| m.focused().is_none() && !m.any_popup_open())
+                    {
+                        output.response.request_focus();
                     }
                 }
 
@@ -5713,6 +5746,28 @@ impl VeloPadApp {
                         }
                         preserved_rc_sel = true;
                         ui.ctx().request_repaint();
+                    }
+                }
+
+                if !output.response.has_focus() {
+                    if let Some((sa, sb)) = doc.large_window_selection {
+                        if sa < sb {
+                            let sel_bg = theme.selection_bg.to_color32();
+                            let hl = Color32::from_rgba_unmultiplied(
+                                sel_bg.r(),
+                                sel_bg.g(),
+                                sel_bg.b(),
+                                if theme.is_dark { 115 } else { 105 },
+                            );
+                            crate::ui::wysiwyg::paint_galley_selection_range(
+                                ui.painter(),
+                                output.galley_pos,
+                                &output.galley,
+                                sa,
+                                sb,
+                                hl,
+                            );
+                        }
                     }
                 }
 

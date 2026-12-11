@@ -189,7 +189,10 @@ pub fn render_markdown_mermaid_pane(
         };
 
         if let Some(pos) = pos_opt {
-            if pressed && body_rect.contains(pos) {
+            let pointer_on_preview = body_rect.contains(pos)
+                && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
+                && !ui.ctx().memory(|m| m.any_popup_open());
+            if pressed && pointer_on_preview {
                 if let Some(idx) = hit_block(pos) {
                     prev_sel.anchor_idx = Some(idx);
                     prev_sel.head_idx = Some(idx);

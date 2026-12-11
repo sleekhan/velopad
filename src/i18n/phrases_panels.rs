@@ -217,4 +217,5 @@ pub const PHRASES_PANELS: &[Phrase] = &[
     ("No Proxy (Optional):", "프록시 예외 (선택):", "プロキシ除外 (任意):", "代理例外 (可选):"),
     ("Proxy Settings...", "프록시 설정...", "プロキシ設定...", "代理设置..."),
     ("Ready to check for updates.", "업데이트를 확인할 준비가 되었습니다.", "アップデートの確認準備ができました。", "已准备好检查更新。"),
+    ("WYSIWYG Editor", "WYSIWYG 에디터", "WYSIWYG エディタ", "WYSIWYG 编辑器"),
 ];

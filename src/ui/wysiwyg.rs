@@ -717,7 +717,87 @@ pub fn render_wysiwyg_editor(
         }
     }
 
-    // ---- 1. Confluence-style Rich Formatting Toolbar ----
+    // ---- 1a. Header Bar (matching Markdown Preview style so top-right buttons stay crisp & visible) ----
+    Frame::none()
+        .fill(theme.tab_bar_bg.to_color32())
+        .inner_margin(Margin::symmetric(10.0, 5.0))
+        .stroke(Stroke::new(0.5_f32, border))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tx(lang, "WYSIWYG Editor"))
+                        .strong()
+                        .size(12.2)
+                        .color(accent),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().button_padding = vec2(7.0, 2.5);
+                    if ui
+                        .small_button(tx(lang, "Source"))
+                        .on_hover_text(tx(lang, "Switch to Markdown Source"))
+                        .clicked()
+                    {
+                        action.switch_to_source = true;
+                    }
+                    ui.add_space(4.0);
+                    if ui
+                        .small_button("HTML")
+                        .on_hover_text(tx(lang, "Export Preview as HTML"))
+                        .clicked()
+                    {
+                        action.export_html = true;
+                    }
+                    ui.add_space(4.0);
+                    if ui
+                        .small_button("Copy RTF")
+                        .on_hover_text(tx(lang, "Copy as Rich Text (RTF) for Word / Pages"))
+                        .clicked()
+                    {
+                        let md = if let Some(ms) = state.multi_sel {
+                            if !ms.is_empty() {
+                                extract_multi_selection_markdown(&state.blocks, ms)
+                            } else {
+                                serialize_markdown_blocks(&state.blocks)
+                            }
+                        } else if let (Some(b_idx), Some((s0, s1))) =
+                            (state.active_block, state.active_selection)
+                        {
+                            if s0 != s1 && b_idx < state.blocks.len() {
+                                extract_multi_selection_markdown(
+                                    &state.blocks,
+                                    MultiBlockSelection {
+                                        anchor: (b_idx, s0),
+                                        head: (b_idx, s1),
+                                    },
+                                )
+                            } else {
+                                serialize_markdown_blocks(&state.blocks)
+                            }
+                        } else {
+                            serialize_markdown_blocks(&state.blocks)
+                        };
+                        copy_markdown_rich(&md);
+                        action.copied_rich = true;
+                    }
+                    ui.add_space(4.0);
+                    if ui.small_button("+").clicked() {
+                        state.zoom = (state.zoom + 0.1).min(2.0);
+                    }
+                    ui.label(
+                        RichText::new(format!("{}%", (state.zoom * 100.0).round() as i32))
+                            .size(11.0)
+                            .color(muted),
+                    );
+                    if ui.small_button("-").clicked() {
+                        state.zoom = (state.zoom - 0.1).max(0.7);
+                    }
+                });
+            });
+        });
+
+    // ---- 1b. Confluence-style Rich Formatting Toolbar ----
     Frame::none()
         .fill(toolbar_bg)
         .inner_margin(Margin::symmetric(12.0, 6.0))
@@ -955,83 +1035,6 @@ pub fn render_wysiwyg_editor(
                         state.insert_block_after(anchor_idx, WysiwygBlock::Divider);
                         dirty_structural = true;
                         ui.close_menu();
-                    }
-                });
-
-                // Right-aligned controls: Zoom, HTML Export, Source Mode
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    if pill_btn(
-                        ui,
-                        tx(lang, "Source"),
-                        false,
-                        accent,
-                        fg,
-                        tx(lang, "Switch to Markdown Source"),
-                    )
-                    .clicked()
-                    {
-                        action.switch_to_source = true;
-                    }
-                    if pill_btn(
-                        ui,
-                        "HTML",
-                        false,
-                        accent,
-                        fg,
-                        tx(lang, "Export Preview as HTML"),
-                    )
-                    .clicked()
-                    {
-                        action.export_html = true;
-                    }
-                    if pill_btn(
-                        ui,
-                        "Copy RTF",
-                        false,
-                        accent,
-                        fg,
-                        tx(lang, "Copy as Rich Text (RTF) for Word / Pages"),
-                    )
-                    .clicked()
-                    {
-                        let md = if let Some(ms) = state.multi_sel {
-                            if !ms.is_empty() {
-                                extract_multi_selection_markdown(&state.blocks, ms)
-                            } else {
-                                serialize_markdown_blocks(&state.blocks)
-                            }
-                        } else if let (Some(b_idx), Some((s0, s1))) =
-                            (state.active_block, state.active_selection)
-                        {
-                            if s0 != s1 && b_idx < state.blocks.len() {
-                                extract_multi_selection_markdown(
-                                    &state.blocks,
-                                    MultiBlockSelection {
-                                        anchor: (b_idx, s0),
-                                        head: (b_idx, s1),
-                                    },
-                                )
-                            } else {
-                                serialize_markdown_blocks(&state.blocks)
-                            }
-                        } else {
-                            serialize_markdown_blocks(&state.blocks)
-                        };
-                        copy_markdown_rich(&md);
-                        action.copied_rich = true;
-                    }
-                    toolbar_vsep(ui, border);
-                    if ui.small_button("+").clicked() {
-                        state.zoom = (state.zoom + 0.1).min(2.0);
-                    }
-                    ui.label(
-                        RichText::new(format!("{}%", (state.zoom * 100.0).round() as i32))
-                            .size(11.0)
-                            .color(muted),
-                    );
-                    if ui.small_button("-").clicked() {
-                        state.zoom = (state.zoom - 0.1).max(0.7);
                     }
                 });
             });
@@ -1456,8 +1459,11 @@ pub fn render_wysiwyg_editor(
 
     if let Some(pos) = pointer_pos {
         let in_canvas = canvas_rect.contains(pos);
+        let pointer_on_canvas = in_canvas
+            && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
+            && !ui.ctx().memory(|m| m.any_popup_open());
 
-        if primary_pressed && in_canvas {
+        if primary_pressed && pointer_on_canvas {
             if let Some((hb_idx, char_idx, hb_rect)) = hit_test_block_char(&hitboxes, &state.blocks, pos) {
                 // Only handle clicks inside the block's content area (not left gutter buttons or table/image controls)
                 let clicked_inside_content = pos.x >= hb_rect.left() - 4.0;
@@ -3230,6 +3236,26 @@ fn render_focused_text_edit(
             *active_rcursor =
                 Some((idx, r.primary.rcursor.row, total_rows, r.primary.rcursor.column));
         }
+    } else if *active_block == Some(idx) {
+        if let Some((a, b)) = *active_selection {
+            if a != b {
+                let sel_bg = ui.visuals().selection.bg_fill;
+                let hl = Color32::from_rgba_unmultiplied(
+                    sel_bg.r(),
+                    sel_bg.g(),
+                    sel_bg.b(),
+                    if ui.visuals().dark_mode { 115 } else { 105 },
+                );
+                paint_galley_selection_range(
+                    ui.painter(),
+                    out.galley_pos,
+                    &out.galley,
+                    a,
+                    b,
+                    hl,
+                );
+            }
+        }
     }
 
     let galley_info = Some((out.galley_pos, out.galley, false));
@@ -3308,6 +3334,26 @@ fn render_code_text_edit(
             *active_rcursor =
                 Some((idx, r.primary.rcursor.row, total_rows, r.primary.rcursor.column));
         }
+    } else if *active_block == Some(idx) {
+        if let Some((a, b)) = *active_selection {
+            if a != b {
+                let sel_bg = ui.visuals().selection.bg_fill;
+                let hl = Color32::from_rgba_unmultiplied(
+                    sel_bg.r(),
+                    sel_bg.g(),
+                    sel_bg.b(),
+                    if ui.visuals().dark_mode { 115 } else { 105 },
+                );
+                paint_galley_selection_range(
+                    ui.painter(),
+                    out.galley_pos,
+                    &out.galley,
+                    a,
+                    b,
+                    hl,
+                );
+            }
+        }
     }
 
     let galley_info = Some((out.galley_pos, out.galley, false));
@@ -3362,7 +3408,7 @@ fn hit_test_block_char(
     Some((hb.idx, char_idx, hb.rect))
 }
 
-fn paint_galley_selection_range(
+pub(crate) fn paint_galley_selection_range(
     painter: &egui::Painter,
     galley_pos: Pos2,
     galley: &Galley,
