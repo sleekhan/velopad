@@ -1899,6 +1899,7 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
                 ui.checkbox(&mut app.settings.show_eol, tr.view_show_eol);
                 ui.checkbox(&mut app.settings.restore_session, tx(lang, "Remember Current Session for Next Launch"));
                 ui.checkbox(&mut app.settings.auto_backup, tx(lang, "Enable Session Snapshot & Periodic Backup"));
+                ui.checkbox(&mut app.settings.auto_check_updates, tx(lang, "Check for Updates Automatically on Startup"));
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button(tr.dlg_save_prefs).clicked() {
@@ -1959,8 +1960,167 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
                 ui.strong(tx(lang, "Themes & Shortcuts:"));
                 ui.label(tx(lang, "- Settings -> Style Configurator... to customize or import XML themes"));
                 ui.label(tx(lang, "- Settings -> Shortcut Mapper... (Shift+Cmd+K) to customize keyboard shortcuts"));
+                ui.separator();
+                if ui.button(tx(lang, "Check for Updates...")).clicked() {
+                    app.start_update_check(false);
+                }
             });
         app.show_about_dialog = open;
+    }
+
+    // 11b. GitHub Releases Auto-Update Dialog
+    if app.show_update_dialog {
+        use crate::core::updater::{UpdateState, CURRENT_VERSION};
+        let mut open = app.show_update_dialog;
+        let mut close_now = false;
+        let mut do_recheck = false;
+        let mut do_install: Option<crate::core::updater::ReleaseInfo> = None;
+        let mut do_skip: Option<String> = None;
+        let mut do_open_url: Option<String> = None;
+        let accent = app.active_theme().tab_accent.to_color32();
+        let muted = app.active_theme().text_muted.to_color32();
+        let state_snapshot = app.update_state.clone();
+
+        dlg_window(ctx, tx(lang, "Software Update"))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(470.0)
+            .show(ctx, |ui| match &state_snapshot {
+                UpdateState::Idle | UpdateState::Checking => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(tx(lang, "Checking GitHub Releases for updates..."));
+                    });
+                }
+                UpdateState::UpToDate => {
+                    ui.heading(tx(lang, "VeloPad is up to date."));
+                    ui.add_space(4.0);
+                    ui.label(txf(
+                        lang,
+                        "You are running the latest version (v{0}).",
+                        &[&CURRENT_VERSION],
+                    ));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(tx(lang, "Check Again")).clicked() {
+                            do_recheck = true;
+                        }
+                        if ui.button(tx(lang, "Close")).clicked() {
+                            close_now = true;
+                        }
+                    });
+                }
+                UpdateState::Available(info) => {
+                    ui.heading(
+                        RichText::new(txf(
+                            lang,
+                            "New version v{0} is available!",
+                            &[&info.version],
+                        ))
+                        .color(accent),
+                    );
+                    ui.small(
+                        RichText::new(txf(
+                            lang,
+                            "Current version: v{0}  ->  Latest: v{1}",
+                            &[&CURRENT_VERSION, &info.version],
+                        ))
+                        .color(muted),
+                    );
+                    ui.separator();
+                    ui.strong(tx(lang, "Release Notes:"));
+                    egui::ScrollArea::vertical()
+                        .id_salt("update_release_notes")
+                        .max_height(210.0)
+                        .show(ui, |ui| {
+                            let notes = if info.body.trim().is_empty() {
+                                tx(lang, "(No release notes provided.)")
+                            } else {
+                                info.body.as_str()
+                            };
+                            ui.label(notes);
+                        });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if info.dmg_url.is_some() {
+                            if ui
+                                .button(RichText::new(tx(lang, "Update & Restart")).strong())
+                                .clicked()
+                            {
+                                do_install = Some(info.clone());
+                            }
+                        }
+                        if ui.button(tx(lang, "Open GitHub Release")).clicked() {
+                            do_open_url = Some(info.html_url.clone());
+                        }
+                        if ui.button(tx(lang, "Skip This Version")).clicked() {
+                            do_skip = Some(info.tag_name.clone());
+                            close_now = true;
+                        }
+                        if ui.button(tx(lang, "Later")).clicked() {
+                            close_now = true;
+                        }
+                    });
+                }
+                UpdateState::Installing { info, stage } => {
+                    ui.heading(txf(lang, "Updating to v{0}...", &[&info.version]));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(stage);
+                    });
+                    ui.add_space(4.0);
+                    ui.small(
+                        RichText::new(tx(
+                            lang,
+                            "Your open tabs and unsaved changes will be saved automatically before restarting.",
+                        ))
+                        .color(muted),
+                    );
+                }
+                UpdateState::OpenedDmg(path) => {
+                    ui.heading(tx(lang, "Update DMG Downloaded"));
+                    ui.add_space(4.0);
+                    ui.label(tx(
+                        lang,
+                        "The verified DMG has been opened in Finder. Drag VeloPad.app to Applications to finish updating.",
+                    ));
+                    ui.small(RichText::new(path.display().to_string()).color(muted));
+                    ui.add_space(8.0);
+                    if ui.button(tx(lang, "Close")).clicked() {
+                        close_now = true;
+                    }
+                }
+                UpdateState::Error(err) => {
+                    ui.heading(tx(lang, "Update Check Failed"));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(err).color(Color32::from_rgb(235, 110, 110)));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(tx(lang, "Retry")).clicked() {
+                            do_recheck = true;
+                        }
+                        if ui.button(tx(lang, "Close")).clicked() {
+                            close_now = true;
+                        }
+                    });
+                }
+            });
+
+        if do_recheck {
+            app.start_update_check(false);
+        }
+        if let Some(info) = do_install {
+            app.start_update_install(info);
+        }
+        if let Some(tag) = do_skip {
+            app.settings.skipped_update_version = Some(tag);
+            crate::storage::config::save_settings(&app.settings);
+        }
+        if let Some(url) = do_open_url {
+            ctx.open_url(egui::OpenUrl::new_tab(url));
+        }
+        app.show_update_dialog = open && !close_now;
     }
 
     // 12. Notepad++ Shortcut Mapper Dialog (Live Key Capture & Conflict Detection)

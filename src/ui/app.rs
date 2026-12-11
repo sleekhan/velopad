@@ -10,6 +10,9 @@ use crate::core::tools::{
     hex_to_ascii, json_minify, json_pretty, md5_hex, parse_function_list, sha256_hex, url_decode,
     url_encode, xml_minify, xml_pretty,
 };
+use crate::core::updater::{
+    check_latest_release_sync, download_and_prepare_install, ReleaseInfo, UpdateEvent, UpdateState,
+};
 use crate::i18n::{tr, Tr, UiLang};
 use crate::platform::macos_bridge;
 use crate::storage::backup::{
@@ -26,6 +29,7 @@ use crate::ui::fonts::configure_fonts;
 use crate::ui::icons::{paint_icon, toolbar_icon_btn, IconKind};
 use crate::ui::panels as ui_panels;
 use crate::ui::preview::{export_markdown_mermaid_html, render_markdown_mermaid_pane};
+use std::sync::mpsc::{self, Receiver};
 use chrono::Local;
 use egui::text::{CCursor, CCursorRange};
 use egui::{pos2, vec2, Align2, Color32, FontId, Key, Modifiers, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Vec2};
@@ -146,6 +150,10 @@ pub struct VeloPadApp {
     /// Timestamp of the last IME Commit that inserted a space (guards against
     /// macOS Korean IME emitting both Ime::Commit(" ") and Event::Text(" ")).
     pub last_ime_space_commit: Option<Instant>,
+    // GitHub Releases auto-updater state
+    pub show_update_dialog: bool,
+    pub update_state: UpdateState,
+    pub update_rx: Option<Receiver<UpdateEvent>>,
 }
 
 impl VeloPadApp {
@@ -258,6 +266,9 @@ impl VeloPadApp {
             tab_drag: None,
             pending_editor_focus: false,
             last_ime_space_commit: None,
+            show_update_dialog: false,
+            update_state: UpdateState::Idle,
+            update_rx: None,
         };
 
         if app.settings.restore_session {
@@ -279,7 +290,130 @@ impl VeloPadApp {
 
         app.last_state_fingerprint = app.compute_state_fingerprint();
         app.apply_theme(&cc.egui_ctx);
+        if app.settings.auto_check_updates {
+            app.start_update_check(true);
+        }
         app
+    }
+
+    pub fn start_update_check(&mut self, silent: bool) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Installing { .. }
+        ) {
+            if !silent {
+                self.show_update_dialog = true;
+            }
+            return;
+        }
+        self.update_state = UpdateState::Checking;
+        if !silent {
+            self.show_update_dialog = true;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = check_latest_release_sync();
+            let _ = tx.send(UpdateEvent::CheckDone { silent, result });
+        });
+    }
+
+    pub fn start_update_install(&mut self, info: ReleaseInfo) {
+        self.update_state = UpdateState::Installing {
+            info: info.clone(),
+            stage: "Preparing download...".to_string(),
+        };
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || {
+            download_and_prepare_install(&info, &tx);
+        });
+    }
+
+    pub fn poll_update_events(&mut self, ctx: &egui::Context) {
+        let mut received = Vec::new();
+        let mut finished = false;
+        if let Some(ref rx) = self.update_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => received.push(ev),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for ev in received {
+            match ev {
+                UpdateEvent::CheckDone { silent, result } => {
+                    finished = true;
+                    match result {
+                        Ok(Some(info)) => {
+                            let skipped = self
+                                .settings
+                                .skipped_update_version
+                                .as_deref()
+                                == Some(info.tag_name.as_str());
+                            self.update_state = UpdateState::Available(info.clone());
+                            if !silent || !skipped {
+                                self.show_update_dialog = true;
+                            }
+                        }
+                        Ok(None) => {
+                            self.update_state = UpdateState::UpToDate;
+                        }
+                        Err(err) => {
+                            if silent {
+                                self.update_state = UpdateState::Idle;
+                            } else {
+                                self.update_state = UpdateState::Error(err);
+                            }
+                        }
+                    }
+                }
+                UpdateEvent::InstallStage(stage) => {
+                    if let UpdateState::Installing { info, .. } = &self.update_state {
+                        self.update_state = UpdateState::Installing {
+                            info: info.clone(),
+                            stage,
+                        };
+                    }
+                }
+                UpdateEvent::InstallReadyRelaunch {
+                    script_path,
+                    target_app: _,
+                } => {
+                    finished = true;
+                    // Flush all crash-safe backups & settings before swapping the .app bundle
+                    self.flush_backup_now();
+                    save_settings(&self.settings);
+                    let _ = std::process::Command::new("/bin/sh")
+                        .arg(&script_path)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                    self.allow_quit = true;
+                    self.request_quit_now = true;
+                }
+                UpdateEvent::InstallOpenedDmg(path) => {
+                    finished = true;
+                    self.update_state = UpdateState::OpenedDmg(path);
+                }
+                UpdateEvent::InstallError(err) => {
+                    finished = true;
+                    self.update_state = UpdateState::Error(err);
+                }
+            }
+            ctx.request_repaint();
+        }
+        if finished {
+            self.update_rx = None;
+        } else if self.update_rx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
     }
 
     pub fn compute_state_fingerprint(&self) -> u64 {
@@ -2840,6 +2974,15 @@ impl VeloPadApp {
 
                     // HELP
                     ui.menu_button(t.menu_help, |ui| {
+                        let lang = self.ui_lang();
+                        if ui
+                            .button(crate::i18n::tx(lang, "Check for Updates..."))
+                            .clicked()
+                        {
+                            self.start_update_check(false);
+                            ui.close_menu();
+                        }
+                        ui.separator();
                         if ui.button(t.help_about).clicked() {
                             self.show_about_dialog = true;
                             ui.close_menu();
@@ -5196,6 +5339,7 @@ impl eframe::App for VeloPadApp {
         });
 
         self.poll_background_search(ctx);
+        self.poll_update_events(ctx);
         for path in macos_bridge::drain_pending_open_paths() {
             self.open_path_or_folder(&path);
         }

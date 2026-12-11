@@ -40,6 +40,8 @@ pub struct AppSettings {
     pub window_pos: Option<[f32; 2]>,
     pub window_size: Option<[f32; 2]>,
     pub window_maximized: bool,
+    pub auto_check_updates: bool,
+    pub skipped_update_version: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -79,6 +81,8 @@ impl Default for AppSettings {
             window_pos: None,
             window_size: None,
             window_maximized: false,
+            auto_check_updates: true,
+            skipped_update_version: None,
         }
     }
 }

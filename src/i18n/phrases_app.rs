@@ -50,4 +50,5 @@ pub const PHRASES_APP: &[Phrase] = &[
     ("Find References (Shift+F12)", "참조 찾기 (Shift+F12)", "参照を検索 (Shift+F12)", "查找引用 (Shift+F12)"),
     ("Save", "저장", "保存", "保存"),
     ("Remove Empty Lines in Selection", "선택 영역 빈 줄 제거", "選択範囲の空行を削除", "移除选中区域的空行"),
+    ("Check for Updates...", "업데이트 확인...", "アップデートを確認...", "检查更新..."),
 ];
