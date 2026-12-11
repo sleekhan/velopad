@@ -1907,6 +1907,69 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
                 ui.checkbox(&mut app.settings.auto_backup, tx(lang, "Enable Session Snapshot & Periodic Backup"));
                 ui.checkbox(&mut app.settings.auto_check_updates, tx(lang, "Check for Updates Automatically on Startup"));
                 ui.separator();
+                ui.strong(tx(lang, "Network Proxy"));
+                {
+                    use crate::storage::config::ProxyMode;
+                    let mode_label = |m: ProxyMode| match m {
+                        ProxyMode::System => tx(lang, "System Proxy (Auto)"),
+                        ProxyMode::None => tx(lang, "No Proxy (Direct)"),
+                        ProxyMode::Manual => tx(lang, "Manual Proxy"),
+                    };
+                    egui::Grid::new("prefs_proxy_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label(tx(lang, "Proxy Mode:"));
+                            egui::ComboBox::from_id_salt("pref_proxy_mode_combo")
+                                .width(220.0)
+                                .selected_text(mode_label(app.settings.proxy.mode))
+                                .show_ui(ui, |ui| {
+                                    for m in [ProxyMode::System, ProxyMode::None, ProxyMode::Manual]
+                                    {
+                                        ui.selectable_value(
+                                            &mut app.settings.proxy.mode,
+                                            m,
+                                            mode_label(m),
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+
+                            if app.settings.proxy.mode == ProxyMode::Manual {
+                                ui.label(tx(lang, "Proxy URL:"));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut app.settings.proxy.url)
+                                        .desired_width(220.0)
+                                        .hint_text("http://proxy.company.com:8080"),
+                                );
+                                ui.end_row();
+
+                                ui.label(tx(lang, "Username (Optional):"));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut app.settings.proxy.username)
+                                        .desired_width(220.0),
+                                );
+                                ui.end_row();
+
+                                ui.label(tx(lang, "Password (Optional):"));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut app.settings.proxy.password)
+                                        .password(true)
+                                        .desired_width(220.0),
+                                );
+                                ui.end_row();
+
+                                ui.label(tx(lang, "No Proxy (Optional):"));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut app.settings.proxy.no_proxy)
+                                        .desired_width(220.0)
+                                        .hint_text("localhost,127.0.0.1"),
+                                );
+                                ui.end_row();
+                            }
+                        });
+                }
+                ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button(tr.dlg_save_prefs).clicked() {
                         crate::storage::config::save_settings(&app.settings);
@@ -1983,6 +2046,7 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
         let mut do_install: Option<crate::core::updater::ReleaseInfo> = None;
         let mut do_skip: Option<String> = None;
         let mut do_open_url: Option<String> = None;
+        let mut do_open_proxy_prefs = false;
         let accent = app.active_theme().tab_accent.to_color32();
         let muted = app.active_theme().text_muted.to_color32();
         let state_snapshot = app.update_state.clone();
@@ -1992,7 +2056,19 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
             .collapsible(false)
             .default_width(470.0)
             .show(ctx, |ui| match &state_snapshot {
-                UpdateState::Idle | UpdateState::Checking => {
+                UpdateState::Idle => {
+                    ui.label(tx(lang, "Ready to check for updates."));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(tx(lang, "Check Again")).clicked() {
+                            do_recheck = true;
+                        }
+                        if ui.button(tx(lang, "Close")).clicked() {
+                            close_now = true;
+                        }
+                    });
+                }
+                UpdateState::Checking => {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(tx(lang, "Checking GitHub Releases for updates..."));
@@ -2106,6 +2182,10 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
                         if ui.button(tx(lang, "Retry")).clicked() {
                             do_recheck = true;
                         }
+                        if ui.button(tx(lang, "Proxy Settings...")).clicked() {
+                            do_open_proxy_prefs = true;
+                            close_now = true;
+                        }
                         if ui.button(tx(lang, "Close")).clicked() {
                             close_now = true;
                         }
@@ -2115,6 +2195,9 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
 
         if do_recheck {
             app.start_update_check(false);
+        }
+        if do_open_proxy_prefs {
+            app.show_preferences_dialog = true;
         }
         if let Some(info) = do_install {
             app.start_update_install(info);

@@ -1,7 +1,10 @@
+use crate::storage::config::{ProxyMode, ProxySettings};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::Sender;
 
 pub const GITHUB_REPO: &str = "sleekhan/velopad";
@@ -134,25 +137,194 @@ fn parse_release_json_for_arch(json: &str, arch_token: &str) -> Result<ReleaseIn
     })
 }
 
+fn escape_curl_config_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' | '\n' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Parse macOS `scutil --proxy` output and return the preferred proxy URL for HTTPS requests.
+pub fn parse_scutil_proxy_output(output: &str) -> Option<String> {
+    let mut kv: HashMap<&str, &str> = HashMap::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if !key.is_empty() && !val.is_empty() {
+                kv.insert(key, val);
+            }
+        }
+    }
+
+    let fmt_host_port = |scheme: &str, host: &str, port: Option<&str>| -> String {
+        let host = host.trim();
+        let has_scheme = host.contains("://");
+        let base = if has_scheme {
+            host.to_string()
+        } else {
+            format!("{}://{}", scheme, host)
+        };
+        match port.map(str::trim).filter(|p| !p.is_empty() && *p != "0") {
+            Some(p) if !host.contains(':') => format!("{}:{}", base, p),
+            _ => base,
+        }
+    };
+
+    if kv.get("HTTPSEnable").copied() == Some("1") {
+        if let Some(&host) = kv.get("HTTPSProxy") {
+            return Some(fmt_host_port("http", host, kv.get("HTTPSPort").copied()));
+        }
+    }
+    if kv.get("HTTPEnable").copied() == Some("1") {
+        if let Some(&host) = kv.get("HTTPProxy") {
+            return Some(fmt_host_port("http", host, kv.get("HTTPPort").copied()));
+        }
+    }
+    if kv.get("SOCKSEnable").copied() == Some("1") {
+        if let Some(&host) = kv.get("SOCKSProxy") {
+            return Some(fmt_host_port("socks5h", host, kv.get("SOCKSPort").copied()));
+        }
+    }
+    None
+}
+
+fn has_env_proxy() -> bool {
+    for var in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ] {
+        if let Ok(v) = std::env::var(var) {
+            if !v.trim().is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn detect_macos_system_proxy() -> Option<String> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let out = Command::new("/usr/sbin/scutil")
+        .arg("--proxy")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_scutil_proxy_output(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Build extra `curl` arguments and optional `-K -` stdin config (used for credentials so
+/// passwords are never exposed in process arguments).
+pub fn build_curl_proxy_invocation(
+    proxy: &ProxySettings,
+    env_has_proxy: bool,
+    system_proxy: Option<&str>,
+) -> (Vec<String>, Option<String>) {
+    match proxy.mode {
+        ProxyMode::None => (vec!["--noproxy".to_string(), "*".to_string()], None),
+        ProxyMode::System => {
+            if env_has_proxy {
+                (Vec::new(), None)
+            } else if let Some(sys) = system_proxy.map(str::trim).filter(|s| !s.is_empty()) {
+                (vec!["--proxy".to_string(), sys.to_string()], None)
+            } else {
+                (Vec::new(), None)
+            }
+        }
+        ProxyMode::Manual => {
+            let mut args = Vec::new();
+            let mut stdin_cfg: Option<String> = None;
+            let url = proxy.url.trim();
+            if !url.is_empty() {
+                args.push("--proxy".to_string());
+                args.push(url.to_string());
+                if !proxy.no_proxy.trim().is_empty() {
+                    args.push("--noproxy".to_string());
+                    args.push(proxy.no_proxy.trim().to_string());
+                }
+                if !proxy.username.trim().is_empty() {
+                    args.push("-K".to_string());
+                    args.push("-".to_string());
+                    let u = escape_curl_config_value(proxy.username.trim());
+                    let p = escape_curl_config_value(&proxy.password);
+                    stdin_cfg = Some(format!("proxy-user = \"{}:{}\"\n", u, p));
+                }
+            }
+            (args, stdin_cfg)
+        }
+    }
+}
+
+fn run_curl(base_args: &[&str], proxy: &ProxySettings) -> std::io::Result<Output> {
+    let env_proxy = matches!(proxy.mode, ProxyMode::System) && has_env_proxy();
+    let sys_proxy = if matches!(proxy.mode, ProxyMode::System) && !env_proxy {
+        detect_macos_system_proxy()
+    } else {
+        None
+    };
+    let (proxy_args, stdin_cfg) =
+        build_curl_proxy_invocation(proxy, env_proxy, sys_proxy.as_deref());
+
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args(base_args);
+    cmd.args(&proxy_args);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    if let Some(cfg) = stdin_cfg {
+        cmd.stdin(Stdio::piped());
+        let mut child = cmd.spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(cfg.as_bytes());
+        }
+        child.wait_with_output()
+    } else {
+        cmd.stdin(Stdio::null());
+        cmd.output()
+    }
+}
+
 /// Check GitHub Releases (`latest`) synchronously using macOS system `curl`.
-pub fn check_latest_release_sync() -> Result<Option<ReleaseInfo>, String> {
+/// Uses tighter timeouts when `silent` is `true` so offline/firewalled startups fail fast.
+pub fn check_latest_release_sync(
+    silent: bool,
+    proxy: &ProxySettings,
+) -> Result<Option<ReleaseInfo>, String> {
     let url = format!("https://api.github.com/repos/{}/releases/latest", GITHUB_REPO);
-    let ua = format!("VeloPad/{}", CURRENT_VERSION);
-    let output = Command::new("/usr/bin/curl")
-        .args([
+    let ua = format!("User-Agent: VeloPad/{}", CURRENT_VERSION);
+    let connect_timeout = if silent { "4" } else { "8" };
+    let max_time = if silent { "8" } else { "20" };
+    let output = run_curl(
+        &[
             "-fsSL",
             "--connect-timeout",
-            "8",
+            connect_timeout,
             "--max-time",
-            "20",
+            max_time,
             "-H",
             "Accept: application/vnd.github+json",
             "-H",
-            &format!("User-Agent: {}", ua),
+            &ua,
             &url,
-        ])
-        .output()
-        .map_err(|e| format!("Failed to invoke curl: {}", e))?;
+        ],
+        proxy,
+    )
+    .map_err(|e| format!("Failed to invoke curl: {}", e))?;
 
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -215,7 +387,11 @@ fn shell_quote(s: &str) -> String {
 /// Download the DMG, verify SHA-256 (when available), and prepare an atomic `.app`
 /// replacement + relaunch script (or open the DMG in Finder if not running from a
 /// writable `.app` bundle).
-pub fn download_and_prepare_install(info: &ReleaseInfo, tx: &Sender<UpdateEvent>) {
+pub fn download_and_prepare_install(
+    info: &ReleaseInfo,
+    proxy: &ProxySettings,
+    tx: &Sender<UpdateEvent>,
+) {
     let Some(ref dmg_url) = info.dmg_url else {
         let _ = tx.send(UpdateEvent::InstallError(
             "No macOS .dmg asset found in this release.".to_string(),
@@ -243,21 +419,23 @@ pub fn download_and_prepare_install(info: &ReleaseInfo, tx: &Sender<UpdateEvent>
         dmg_filename
     )));
 
-    let ua = format!("VeloPad/{}", CURRENT_VERSION);
-    let dl = Command::new("/usr/bin/curl")
-        .args([
+    let ua = format!("User-Agent: VeloPad/{}", CURRENT_VERSION);
+    let dmg_path_str = dmg_path.to_string_lossy().to_string();
+    let dl = run_curl(
+        &[
             "-fSL",
             "--connect-timeout",
             "15",
             "--max-time",
             "300",
             "-H",
-            &format!("User-Agent: {}", ua),
+            &ua,
             "-o",
-            &dmg_path.to_string_lossy(),
+            &dmg_path_str,
             dmg_url,
-        ])
-        .output();
+        ],
+        proxy,
+    );
 
     match dl {
         Ok(out) if out.status.success() => {}
@@ -280,19 +458,19 @@ pub fn download_and_prepare_install(info: &ReleaseInfo, tx: &Sender<UpdateEvent>
     // Verify SHA-256 checksum if the release provides a .sha256 file
     if let Some(ref sha_url) = info.sha256_url {
         let _ = tx.send(UpdateEvent::InstallStage("Verifying SHA-256 checksum...".to_string()));
-        if let Ok(sha_out) = Command::new("/usr/bin/curl")
-            .args([
+        if let Ok(sha_out) = run_curl(
+            &[
                 "-fsSL",
                 "--connect-timeout",
                 "10",
                 "--max-time",
                 "30",
                 "-H",
-                &format!("User-Agent: {}", ua),
+                &ua,
                 sha_url,
-            ])
-            .output()
-        {
+            ],
+            proxy,
+        ) {
             if sha_out.status.success() {
                 if let Some(expected) = parse_sha256_hex(&String::from_utf8_lossy(&sha_out.stdout)) {
                     match std::fs::read(&dmg_path) {
@@ -478,5 +656,60 @@ mod tests {
             Some("0b3a3dfd5b9e4fe52073637589ed18532fc9d38f5298510b31181dd1af484d8e")
         );
         assert!(parse_sha256_hex("invalid").is_none());
+    }
+
+    #[test]
+    fn test_parse_scutil_proxy_output() {
+        let https_out = "<dictionary> {\n  HTTPEnable : 1\n  HTTPPort : 8080\n  HTTPProxy : http.corp\n  HTTPSEnable : 1\n  HTTPSPort : 8443\n  HTTPSProxy : https.corp\n}\n";
+        assert_eq!(
+            parse_scutil_proxy_output(https_out).as_deref(),
+            Some("http://https.corp:8443")
+        );
+
+        let socks_out = "<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n  SOCKSEnable : 1\n  SOCKSPort : 1080\n  SOCKSProxy : 127.0.0.1\n}\n";
+        assert_eq!(
+            parse_scutil_proxy_output(socks_out).as_deref(),
+            Some("socks5h://127.0.0.1:1080")
+        );
+
+        let disabled_out = "<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n  SOCKSEnable : 0\n}\n";
+        assert!(parse_scutil_proxy_output(disabled_out).is_none());
+    }
+
+    #[test]
+    fn test_build_curl_proxy_invocation() {
+        let direct = ProxySettings {
+            mode: ProxyMode::None,
+            ..Default::default()
+        };
+        let (args, cfg) = build_curl_proxy_invocation(&direct, true, Some("http://sys:8080"));
+        assert_eq!(args, vec!["--noproxy", "*"]);
+        assert!(cfg.is_none());
+
+        let system = ProxySettings::default();
+        let (args, cfg) = build_curl_proxy_invocation(&system, false, Some("http://sys:8080"));
+        assert_eq!(args, vec!["--proxy", "http://sys:8080"]);
+        assert!(cfg.is_none());
+
+        let manual = ProxySettings {
+            mode: ProxyMode::Manual,
+            url: "http://proxy.corp:8080".to_string(),
+            username: "alice".to_string(),
+            password: "p\"w\\1".to_string(),
+            no_proxy: "localhost,127.0.0.1".to_string(),
+        };
+        let (args, cfg) = build_curl_proxy_invocation(&manual, false, None);
+        assert_eq!(
+            args,
+            vec![
+                "--proxy",
+                "http://proxy.corp:8080",
+                "--noproxy",
+                "localhost,127.0.0.1",
+                "-K",
+                "-"
+            ]
+        );
+        assert_eq!(cfg.as_deref(), Some("proxy-user = \"alice:p\\\"w\\\\1\"\n"));
     }
 }

@@ -3,6 +3,43 @@ use crate::storage::backup::atomic_write_bytes;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ProxyMode {
+    /// Follow environment variables (`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`) or macOS System Proxy settings.
+    #[default]
+    System,
+    /// Connect directly and bypass any system/environment proxy.
+    None,
+    /// Use a manually configured proxy server.
+    Manual,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxySettings {
+    pub mode: ProxyMode,
+    /// Proxy server URL, e.g. `http://proxy.company.com:8080` or `socks5://127.0.0.1:1080`.
+    pub url: String,
+    /// Optional proxy authentication username.
+    pub username: String,
+    /// Optional proxy authentication password.
+    pub password: String,
+    /// Comma-separated hosts that bypass the proxy, e.g. `localhost,127.0.0.1,.local`.
+    pub no_proxy: String,
+}
+
+impl Default for ProxySettings {
+    fn default() -> Self {
+        Self {
+            mode: ProxyMode::System,
+            url: String::new(),
+            username: String::new(),
+            password: String::new(),
+            no_proxy: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -42,6 +79,7 @@ pub struct AppSettings {
     pub window_maximized: bool,
     pub auto_check_updates: bool,
     pub skipped_update_version: Option<String>,
+    pub proxy: ProxySettings,
 }
 
 impl Default for AppSettings {
@@ -83,6 +121,7 @@ impl Default for AppSettings {
             window_maximized: false,
             auto_check_updates: true,
             skipped_update_version: None,
+            proxy: ProxySettings::default(),
         }
     }
 }

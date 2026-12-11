@@ -325,8 +325,9 @@ impl VeloPadApp {
         }
         let (tx, rx) = mpsc::channel();
         self.update_rx = Some(rx);
+        let proxy = self.settings.proxy.clone();
         std::thread::spawn(move || {
-            let result = check_latest_release_sync();
+            let result = check_latest_release_sync(silent, &proxy);
             let _ = tx.send(UpdateEvent::CheckDone { silent, result });
         });
     }
@@ -338,14 +339,16 @@ impl VeloPadApp {
         };
         let (tx, rx) = mpsc::channel();
         self.update_rx = Some(rx);
+        let proxy = self.settings.proxy.clone();
         std::thread::spawn(move || {
-            download_and_prepare_install(&info, &tx);
+            download_and_prepare_install(&info, &proxy, &tx);
         });
     }
 
     pub fn poll_update_events(&mut self, ctx: &egui::Context) {
         let mut received = Vec::new();
         let mut finished = false;
+        let mut disconnected = false;
         if let Some(ref rx) = self.update_rx {
             loop {
                 match rx.try_recv() {
@@ -353,6 +356,7 @@ impl VeloPadApp {
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
                         finished = true;
+                        disconnected = true;
                         break;
                     }
                 }
@@ -378,7 +382,7 @@ impl VeloPadApp {
                             self.update_state = UpdateState::UpToDate;
                         }
                         Err(err) => {
-                            if silent {
+                            if silent && !self.show_update_dialog {
                                 self.update_state = UpdateState::Idle;
                             } else {
                                 self.update_state = UpdateState::Error(err);
@@ -423,6 +427,20 @@ impl VeloPadApp {
             ctx.request_repaint();
         }
         if finished {
+            if disconnected
+                && matches!(
+                    self.update_state,
+                    UpdateState::Checking | UpdateState::Installing { .. }
+                )
+            {
+                if self.show_update_dialog {
+                    self.update_state =
+                        UpdateState::Error("Update check was interrupted.".to_string());
+                } else {
+                    self.update_state = UpdateState::Idle;
+                }
+                ctx.request_repaint();
+            }
             self.update_rx = None;
         } else if self.update_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(120));
