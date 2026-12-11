@@ -143,6 +143,9 @@ pub struct VeloPadApp {
     pub tab_drag: Option<(bool, usize)>,
     /// Request keyboard focus for the active editor on the next frame.
     pub pending_editor_focus: bool,
+    /// Timestamp of the last IME Commit that inserted a space (guards against
+    /// macOS Korean IME emitting both Ime::Commit(" ") and Event::Text(" ")).
+    pub last_ime_space_commit: Option<Instant>,
 }
 
 impl VeloPadApp {
@@ -254,6 +257,7 @@ impl VeloPadApp {
             external_prompt: None,
             tab_drag: None,
             pending_editor_focus: false,
+            last_ime_space_commit: None,
         };
 
         if app.settings.restore_session {
@@ -5116,6 +5120,12 @@ impl VeloPadApp {
 
 impl eframe::App for VeloPadApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Deduplicate double spaces emitted by macOS Korean IME (Ime::Commit + Event::Text(" "))
+        let now = Instant::now();
+        ctx.input_mut(|i| {
+            deduplicate_ime_space_events(&mut i.events, &mut self.last_ime_space_commit, now);
+        });
+
         self.poll_background_search(ctx);
         for path in macos_bridge::drain_pending_open_paths() {
             self.open_path_or_folder(&path);
@@ -5528,5 +5538,122 @@ fn ordinal(n: u8) -> &'static str {
         3 => "3rd",
         4 => "4th",
         _ => "5th",
+    }
+}
+
+/// Prevent macOS Korean IME from inserting two spaces on a single Space keypress.
+/// Depending on macOS/winit timing, Space while Korean IME is active can emit both
+/// an `ImeEvent::Commit` containing a trailing/standalone space AND a duplicate
+/// `ImeEvent::Commit(" ")` or `Event::Text(" ")` in the same or immediate next frame.
+fn deduplicate_ime_space_events(
+    events: &mut Vec<egui::Event>,
+    last_ime_space_commit: &mut Option<Instant>,
+    now: Instant,
+) {
+    let has_ime_event = events.iter().any(|ev| matches!(ev, egui::Event::Ime(_)));
+    let has_ime_space_commit = events.iter().any(|ev| {
+        matches!(ev, egui::Event::Ime(egui::ImeEvent::Commit(s)) if s == " " || s.ends_with(' '))
+    });
+    let recent_ime_space = last_ime_space_commit
+        .map(|t| now.saturating_duration_since(t) <= Duration::from_millis(35))
+        .unwrap_or(false);
+
+    if has_ime_space_commit {
+        let mut kept_space_commit = false;
+        events.retain(|ev| match ev {
+            egui::Event::Ime(egui::ImeEvent::Commit(s)) if s == " " => {
+                if kept_space_commit {
+                    false
+                } else {
+                    kept_space_commit = true;
+                    true
+                }
+            }
+            egui::Event::Ime(egui::ImeEvent::Commit(s)) if s.ends_with(' ') => {
+                kept_space_commit = true;
+                true
+            }
+            egui::Event::Text(t) if t == " " => false,
+            _ => true,
+        });
+        *last_ime_space_commit = Some(now);
+    } else if recent_ime_space {
+        let mut dropped = false;
+        events.retain(|ev| {
+            if !dropped && matches!(ev, egui::Event::Text(t) if t == " ") {
+                dropped = true;
+                false
+            } else {
+                true
+            }
+        });
+        if dropped {
+            *last_ime_space_commit = None;
+        }
+    } else if has_ime_event {
+        let mut kept_text_space = false;
+        events.retain(|ev| match ev {
+            egui::Event::Text(t) if t == " " => {
+                if kept_text_space {
+                    false
+                } else {
+                    kept_text_space = true;
+                    true
+                }
+            }
+            _ => true,
+        });
+    }
+}
+
+#[cfg(test)]
+mod ime_space_tests {
+    use super::*;
+    use egui::{Event, ImeEvent};
+
+    #[test]
+    fn deduplicates_commit_space_and_text_space_in_same_frame() {
+        let mut last = None;
+        let now = Instant::now();
+        let mut events = vec![
+            Event::Ime(ImeEvent::Commit("글".to_string())),
+            Event::Ime(ImeEvent::Commit(" ".to_string())),
+            Event::Text(" ".to_string()),
+        ];
+        deduplicate_ime_space_events(&mut events, &mut last, now);
+        assert_eq!(events.len(), 2);
+        assert!(matches!(&events[0], Event::Ime(ImeEvent::Commit(s)) if s == "글"));
+        assert!(matches!(&events[1], Event::Ime(ImeEvent::Commit(s)) if s == " "));
+        assert!(last.is_some());
+    }
+
+    #[test]
+    fn deduplicates_trailing_space_commit_and_extra_commit_space() {
+        let mut last = None;
+        let now = Instant::now();
+        let mut events = vec![
+            Event::Ime(ImeEvent::Commit("글 ".to_string())),
+            Event::Ime(ImeEvent::Commit(" ".to_string())),
+            Event::Text(" ".to_string()),
+        ];
+        deduplicate_ime_space_events(&mut events, &mut last, now);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0], Event::Ime(ImeEvent::Commit(s)) if s == "글 "));
+    }
+
+    #[test]
+    fn suppresses_stray_text_space_immediately_after_ime_space_commit() {
+        let now = Instant::now();
+        let mut last = Some(now);
+        let mut events = vec![Event::Text(" ".to_string())];
+        deduplicate_ime_space_events(&mut events, &mut last, now + Duration::from_millis(10));
+        assert!(events.is_empty());
+        assert!(last.is_none());
+
+        // Normal space after >35ms is preserved
+        let mut last2 = Some(now);
+        let mut events2 = vec![Event::Text(" ".to_string())];
+        deduplicate_ime_space_events(&mut events2, &mut last2, now + Duration::from_millis(120));
+        assert_eq!(events2.len(), 1);
     }
 }
