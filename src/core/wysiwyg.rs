@@ -1090,6 +1090,301 @@ pub fn parse_inline_spans(text: &str) -> Vec<InlineSpan> {
     spans
 }
 
+// ---- Unified Multi-Line Document Editing Helpers ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinePrefixKind {
+    Normal,
+    Heading(u8),
+    Bullet,
+    Ordered,
+    Task,
+    Quote,
+}
+
+/// Strip any leading Markdown block prefix (`# `, `- [ ] `, `- `, `1. `, `> `) from a single line.
+fn strip_line_block_prefix(line: &str) -> &str {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    // Headings
+    let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+    if (1..=6).contains(&hashes) {
+        if let Some(rest) = trimmed[hashes..].strip_prefix(' ') {
+            return rest;
+        }
+    }
+    // Task list
+    for pat in ["- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "* [x] ", "* [X] "] {
+        if let Some(rest) = trimmed.strip_prefix(pat) {
+            return rest;
+        }
+    }
+    // Bullet list
+    for pat in ["- ", "* ", "+ "] {
+        if let Some(rest) = trimmed.strip_prefix(pat) {
+            return rest;
+        }
+    }
+    // Ordered list
+    let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
+    if (1..=6).contains(&digits) {
+        if let Some(rest) = trimmed[digits..]
+            .strip_prefix(". ")
+            .or_else(|| trimmed[digits..].strip_prefix(") "))
+        {
+            return rest;
+        }
+    }
+    // Quote
+    if let Some(rest) = trimmed.strip_prefix("> ") {
+        return rest;
+    }
+    if let Some(rest) = trimmed.strip_prefix('>') {
+        return rest;
+    }
+    line
+}
+
+/// Return the byte range `[start_byte, end_byte]` covering all full lines touched by `sel`.
+pub fn line_byte_range_for_selection(text: &str, sel: Option<(usize, usize)>) -> (usize, usize) {
+    let total_chars = text.chars().count();
+    let (lo_c, hi_c) = match sel {
+        Some((a, b)) => (a.min(b).min(total_chars), a.max(b).min(total_chars)),
+        None => (total_chars, total_chars),
+    };
+    let lo_b = char_to_byte_idx(text, lo_c);
+    let hi_b = char_to_byte_idx(text, hi_c);
+    let line_start = text[..lo_b].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line_end = text[hi_b..]
+        .find('\n')
+        .map(|off| hi_b + off)
+        .unwrap_or(text.len());
+    (line_start, line_end)
+}
+
+/// Toggle or apply a Markdown line prefix across all lines touched by `sel` (single or multi-line).
+/// Returns the new character selection covering the modified lines.
+pub fn toggle_lines_prefix(
+    text: &mut String,
+    sel: Option<(usize, usize)>,
+    kind: LinePrefixKind,
+) -> (usize, usize) {
+    let (start_b, end_b) = line_byte_range_for_selection(text, sel);
+    let slice = &text[start_b..end_b];
+    let lines: Vec<&str> = slice.split('\n').collect();
+
+    // Check if all non-empty lines already have this prefix -> if so, toggle off to Normal
+    let already_has = match kind {
+        LinePrefixKind::Normal => false,
+        LinePrefixKind::Heading(lvl) => {
+            let pat = format!("{} ", "#".repeat(lvl.clamp(1, 6) as usize));
+            lines.iter().all(|l| l.trim_start().starts_with(&pat))
+        }
+        LinePrefixKind::Bullet => lines
+            .iter()
+            .all(|l| {
+                let t = l.trim_start();
+                (t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ "))
+                    && !t.starts_with("- [")
+            }),
+        LinePrefixKind::Ordered => lines
+            .iter()
+            .all(|l| parse_ordered_item(l).is_some()),
+        LinePrefixKind::Task => lines
+            .iter()
+            .all(|l| parse_task_item(l).is_some()),
+        LinePrefixKind::Quote => lines
+            .iter()
+            .all(|l| l.trim_start().starts_with('>')),
+    };
+
+    let effective = if already_has {
+        LinePrefixKind::Normal
+    } else {
+        kind
+    };
+
+    let mut out_lines = Vec::with_capacity(lines.len());
+    for (idx, line) in lines.iter().enumerate() {
+        let stripped = strip_line_block_prefix(line);
+        let new_line = match effective {
+            LinePrefixKind::Normal => stripped.to_string(),
+            LinePrefixKind::Heading(lvl) => {
+                format!("{} {}", "#".repeat(lvl.clamp(1, 6) as usize), stripped)
+            }
+            LinePrefixKind::Bullet => format!("- {}", stripped),
+            LinePrefixKind::Ordered => format!("{}. {}", idx + 1, stripped),
+            LinePrefixKind::Task => format!("- [ ] {}", stripped),
+            LinePrefixKind::Quote => format!("> {}", stripped),
+        };
+        out_lines.push(new_line);
+    }
+
+    let replacement = out_lines.join("\n");
+    let start_c = text[..start_b].chars().count();
+    let repl_chars = replacement.chars().count();
+    text.replace_range(start_b..end_b, &replacement);
+    (start_c, start_c + repl_chars)
+}
+
+/// Insert a standalone Markdown block snippet cleanly around the current cursor line.
+/// Returns the new cursor range inside/after the inserted block.
+pub fn insert_block_at_cursor(
+    text: &mut String,
+    sel: Option<(usize, usize)>,
+    snippet: &str,
+) -> (usize, usize) {
+    let total_chars = text.chars().count();
+    let cursor_c = sel
+        .map(|(a, b)| a.max(b).min(total_chars))
+        .unwrap_or(total_chars);
+    let cursor_b = char_to_byte_idx(text, cursor_c);
+
+    // Find end of current line so we don't split a sentence mid-word
+    let insert_b = text[cursor_b..]
+        .find('\n')
+        .map(|off| cursor_b + off)
+        .unwrap_or(text.len());
+
+    let prefix = if insert_b == 0 {
+        ""
+    } else if text[..insert_b].ends_with("\n\n") {
+        ""
+    } else if text[..insert_b].ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    let suffix = if insert_b < text.len() && text[insert_b..].starts_with("\n\n") {
+        ""
+    } else if insert_b < text.len() && text[insert_b..].starts_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+
+    let full = format!("{}{}{}", prefix, snippet, suffix);
+    let caret_c = text[..insert_b].chars().count()
+        + prefix.chars().count()
+        + snippet.chars().count();
+    text.insert_str(insert_b, &full);
+    (caret_c, caret_c)
+}
+
+/// Inspect the line containing `cursor_char` and return a human-readable block style label.
+pub fn current_line_style_label(text: &str, cursor_char: usize) -> &'static str {
+    let (start_b, end_b) = line_byte_range_for_selection(text, Some((cursor_char, cursor_char)));
+    let line = &text[start_b..end_b];
+    let trimmed = line.trim();
+    if let Some((lvl, _)) = parse_atx_heading(trimmed) {
+        return match lvl {
+            1 => "Heading 1",
+            2 => "Heading 2",
+            3 => "Heading 3",
+            4 => "Heading 4",
+            5 => "Heading 5",
+            _ => "Heading 6",
+        };
+    }
+    if parse_task_item(line).is_some() {
+        return "Task list";
+    }
+    if parse_bullet_item(line).is_some() {
+        return "Bullet list";
+    }
+    if parse_ordered_item(line).is_some() {
+        return "Numbered list";
+    }
+    if trimmed.starts_with("> [!") {
+        return "Callout panel";
+    }
+    if trimmed.starts_with('>') {
+        return "Quote";
+    }
+    if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+        return "Code block";
+    }
+    if parse_image_block(trimmed).is_some() {
+        return "Image";
+    }
+    "Normal text"
+}
+
+/// Toggle `- [ ]` <-> `- [x]` on a specific 0-based line index. Returns true if toggled.
+pub fn toggle_task_checkbox_on_line(text: &mut String, line_idx: usize) -> bool {
+    let mut cur_line = 0usize;
+    let mut byte_pos = 0usize;
+    for line in text.split('\n') {
+        if cur_line == line_idx {
+            if let Some(pos) = line.find("[ ]") {
+                let abs = byte_pos + pos;
+                text.replace_range(abs..abs + 3, "[x]");
+                return true;
+            } else if let Some(pos) = line.find("[x]").or_else(|| line.find("[X]")) {
+                let abs = byte_pos + pos;
+                text.replace_range(abs..abs + 3, "[ ]");
+                return true;
+            }
+            return false;
+        }
+        byte_pos += line.len() + 1;
+        cur_line += 1;
+    }
+    false
+}
+
+/// Embedded visual media items (images and Mermaid diagrams) extracted from a Markdown document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DocumentMedia {
+    Image {
+        line_idx: usize,
+        alt: String,
+        src: String,
+    },
+    Mermaid {
+        line_idx: usize,
+        code: String,
+    },
+}
+
+/// Extract all images (`![alt](src)`) and fenced Mermaid blocks from a Markdown document.
+pub fn extract_document_media(text: &str) -> Vec<DocumentMedia> {
+    let mut media = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if let Some((fc, fl, lang)) = parse_fence_open(trimmed) {
+            let start_line = i;
+            i += 1;
+            let mut buf = Vec::new();
+            while i < lines.len() {
+                if is_fence_close(lines[i].trim(), fc, fl) {
+                    i += 1;
+                    break;
+                }
+                buf.push(lines[i]);
+                i += 1;
+            }
+            if lang.eq_ignore_ascii_case("mermaid") {
+                media.push(DocumentMedia::Mermaid {
+                    line_idx: start_line,
+                    code: buf.join("\n"),
+                });
+            }
+            continue;
+        }
+        if let Some((alt, src)) = parse_image_block(trimmed) {
+            media.push(DocumentMedia::Image {
+                line_idx: i,
+                alt,
+                src,
+            });
+        }
+        i += 1;
+    }
+    media
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1280,5 +1575,35 @@ fn main() {
         );
         let ser = serialize_markdown_blocks(&blocks);
         assert_eq!(parse_markdown_blocks(&ser), blocks);
+    }
+
+    #[test]
+    fn toggle_lines_prefix_multiline_selection() {
+        let mut doc = "첫째 줄\n둘째 줄\n셋째 줄".to_string();
+        // Select across lines 1 and 2
+        let sel = toggle_lines_prefix(&mut doc, Some((1, 8)), LinePrefixKind::Bullet);
+        assert_eq!(doc, "- 첫째 줄\n- 둘째 줄\n셋째 줄");
+        assert_eq!(sel, (0, 13));
+
+        // Toggling bullet again removes it cleanly
+        toggle_lines_prefix(&mut doc, Some(sel), LinePrefixKind::Bullet);
+        assert_eq!(doc, "첫째 줄\n둘째 줄\n셋째 줄");
+
+        // Ordered list across all 3 lines
+        let all_len = doc.chars().count();
+        toggle_lines_prefix(&mut doc, Some((0, all_len)), LinePrefixKind::Ordered);
+        assert_eq!(doc, "1. 첫째 줄\n2. 둘째 줄\n3. 셋째 줄");
+    }
+
+    #[test]
+    fn extract_media_and_toggle_checkbox() {
+        let mut doc = "- [ ] 작업 1\n![다이어그램](img/a.png)\n```mermaid\nflowchart LR\nA-->B\n```".to_string();
+        assert!(toggle_task_checkbox_on_line(&mut doc, 0));
+        assert!(doc.starts_with("- [x] 작업 1"));
+
+        let media = extract_document_media(&doc);
+        assert_eq!(media.len(), 2);
+        assert!(matches!(&media[0], DocumentMedia::Image { alt, src, .. } if alt == "다이어그램" && src == "img/a.png"));
+        assert!(matches!(&media[1], DocumentMedia::Mermaid { code, .. } if code.contains("A-->B")));
     }
 }
