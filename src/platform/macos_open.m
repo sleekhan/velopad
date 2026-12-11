@@ -23,6 +23,10 @@
 @end
 
 @interface NSPasteboard : NSObject
++ (NSPasteboard *)generalPasteboard;
+- (NSInteger)clearContents;
+- (BOOL)setData:(NSData *)data forType:(NSString *)dataType;
+- (BOOL)setString:(NSString *)string forType:(NSString *)dataType;
 - (NSArray *)readObjectsForClasses:(NSArray<Class> *)classArray
                            options:(NSDictionary *)options;
 - (id)propertyListForType:(NSString *)dataType;
@@ -288,5 +292,45 @@ void velopad_detect_macos_lang(char *buf, int buf_len) {
                 buf[buf_len - 1] = '\0';
             }
         }
+    }
+}
+
+/* Copy RTF + HTML + Plain Text simultaneously onto macOS generalPasteboard so
+   Microsoft Word, Apple Pages, Notes, Confluence, and plain editors all paste
+   with full rich formatting (or clean plain text fallback). */
+int velopad_copy_rich_clipboard(
+    const char *rtf_utf8,
+    size_t rtf_len,
+    const char *html_utf8,
+    size_t html_len,
+    const char *plain_utf8,
+    size_t plain_len
+) {
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (!pb) return 0;
+        [pb clearContents];
+        BOOL any_ok = NO;
+        if (rtf_utf8 && rtf_len > 0) {
+            NSData *rtfData = [NSData dataWithBytes:rtf_utf8 length:rtf_len];
+            if (rtfData && [pb setData:rtfData forType:@"public.rtf"]) {
+                any_ok = YES;
+            }
+        }
+        if (html_utf8 && html_len > 0) {
+            NSData *htmlData = [NSData dataWithBytes:html_utf8 length:html_len];
+            if (htmlData && [pb setData:htmlData forType:@"public.html"]) {
+                any_ok = YES;
+            }
+        }
+        if (plain_utf8 && plain_len > 0) {
+            NSString *plainStr = [[NSString alloc] initWithBytes:plain_utf8
+                                                          length:plain_len
+                                                        encoding:NSUTF8StringEncoding];
+            if (plainStr && [pb setString:plainStr forType:@"public.utf8-plain-text"]) {
+                any_ok = YES;
+            }
+        }
+        return any_ok ? 1 : 0;
     }
 }

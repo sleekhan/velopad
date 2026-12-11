@@ -10,6 +10,7 @@
 
 use crate::core::document::Document;
 use crate::core::mermaid::parse_mermaid;
+use crate::core::rtf::markdown_to_rich_clipboard;
 use crate::core::wysiwyg::{
     apply_markdown_input_rule, delete_multi_selection, extract_multi_selection_markdown,
     insert_markdown_link, parse_inline_spans, parse_markdown_blocks, renumber_ordered_lists,
@@ -18,6 +19,7 @@ use crate::core::wysiwyg::{
     WysiwygBlock,
 };
 use crate::i18n::{tx, UiLang};
+use crate::platform::macos_bridge;
 use crate::theme::npp_theme::NppTheme;
 use crate::theme::syntax::SyntaxEngine;
 use crate::ui::preview::render_mermaid_card;
@@ -38,6 +40,7 @@ pub struct WysiwygAction {
     pub switch_to_source: bool,
     pub export_html: bool,
     pub modified: bool,
+    pub copied_rich: bool,
 }
 
 enum CachedImage {
@@ -438,6 +441,7 @@ pub fn render_wysiwyg_editor(
         switch_to_source: false,
         export_html: false,
         modified: false,
+        copied_rich: false,
     };
 
     let bg = theme.editor_bg.to_color32();
@@ -504,6 +508,41 @@ pub fn render_wysiwyg_editor(
             if open_link {
                 state.show_link_popup = true;
                 state.show_image_popup = false;
+            }
+        }
+
+        // Single-block selection Cmd+C -> copy as RTF + HTML + Plain Text!
+        if state.multi_sel.is_none() {
+            if let (Some(b_idx), Some((s0, s1))) = (state.active_block, state.active_selection) {
+                if s0 != s1 && b_idx < state.blocks.len() {
+                    let mut single_copy = false;
+                    ui.ctx().input_mut(|i| {
+                        let mut remove_idx = Vec::new();
+                        for (ei, ev) in i.events.iter().enumerate() {
+                            if matches!(ev, egui::Event::Copy) {
+                                single_copy = true;
+                                remove_idx.push(ei);
+                            }
+                        }
+                        for ei in remove_idx.into_iter().rev() {
+                            i.events.remove(ei);
+                        }
+                        if !single_copy && i.consume_key(Modifiers::COMMAND, Key::C) {
+                            single_copy = true;
+                        }
+                    });
+                    if single_copy {
+                        let md = extract_multi_selection_markdown(
+                            &state.blocks,
+                            MultiBlockSelection {
+                                anchor: (b_idx, s0),
+                                head: (b_idx, s1),
+                            },
+                        );
+                        copy_markdown_rich(&md);
+                        action.copied_rich = true;
+                    }
+                }
             }
         }
 
@@ -585,11 +624,13 @@ pub fn render_wysiwyg_editor(
 
                 if do_copy {
                     let md = extract_multi_selection_markdown(&state.blocks, ms);
-                    ui.ctx().copy_text(md);
+                    copy_markdown_rich(&md);
+                    action.copied_rich = true;
                 }
                 if do_cut {
                     let md = extract_multi_selection_markdown(&state.blocks, ms);
-                    ui.ctx().copy_text(md);
+                    copy_markdown_rich(&md);
+                    action.copied_rich = true;
                     let (cb, cc) = delete_multi_selection(&mut state.blocks, ms);
                     state.multi_sel = None;
                     state.active_block = Some(cb);
@@ -936,6 +977,42 @@ pub fn render_wysiwyg_editor(
                     .clicked()
                     {
                         action.export_html = true;
+                    }
+                    if pill_btn(
+                        ui,
+                        "Copy RTF",
+                        false,
+                        accent,
+                        fg,
+                        tx(lang, "Copy as Rich Text (RTF) for Word / Pages"),
+                    )
+                    .clicked()
+                    {
+                        let md = if let Some(ms) = state.multi_sel {
+                            if !ms.is_empty() {
+                                extract_multi_selection_markdown(&state.blocks, ms)
+                            } else {
+                                serialize_markdown_blocks(&state.blocks)
+                            }
+                        } else if let (Some(b_idx), Some((s0, s1))) =
+                            (state.active_block, state.active_selection)
+                        {
+                            if s0 != s1 && b_idx < state.blocks.len() {
+                                extract_multi_selection_markdown(
+                                    &state.blocks,
+                                    MultiBlockSelection {
+                                        anchor: (b_idx, s0),
+                                        head: (b_idx, s1),
+                                    },
+                                )
+                            } else {
+                                serialize_markdown_blocks(&state.blocks)
+                            }
+                        } else {
+                            serialize_markdown_blocks(&state.blocks)
+                        };
+                        copy_markdown_rich(&md);
+                        action.copied_rich = true;
                     }
                     toolbar_vsep(ui, border);
                     if ui.small_button("+").clicked() {
@@ -3846,6 +3923,11 @@ fn callout_colors(kind: CalloutKind, is_dark: bool) -> (Color32, Color32) {
             Color32::from_rgb(101, 84, 192),
         ),
     }
+}
+
+fn copy_markdown_rich(md: &str) {
+    let payload = markdown_to_rich_clipboard(md);
+    macos_bridge::copy_rich_clipboard(&payload.rtf, &payload.html, &payload.plain);
 }
 
 fn split_text_at_char(s: &str, char_idx: usize) -> (String, String) {

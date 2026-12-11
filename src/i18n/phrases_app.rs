@@ -79,4 +79,5 @@ pub const PHRASES_APP: &[Phrase] = &[
     ("Unsplit All (Merge into 1)", "모든 분할 창 하나로 합치기", "すべての分割を統合", "合并所有分屏"),
     ("Close Pane", "분할 창 닫기", "ペインを閉じる", "关闭分屏"),
     ("Pane", "창", "ペイン", "窗格"),
+    ("Copy as Rich Text (RTF) for Word / Pages", "서식 포함 복사 (RTF — Word / Pages 붙여넣기용)", "リッチテキスト (RTF) としてコピー", "复制为富文本 (RTF，支持 Word / Pages 粘贴)"),
 ];

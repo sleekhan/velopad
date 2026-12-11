@@ -4227,6 +4227,9 @@ impl VeloPadApp {
                 let new_text = self.panes[pane_pos].docs[doc_idx].text.clone();
                 self.sync_cloned_document(doc_id, clone_group, &new_text);
             }
+            if act.copied_rich {
+                self.status_message = "Copied rich text (RTF) to clipboard".to_string();
+            }
             if act.switch_to_source {
                 self.show_wysiwyg = false;
                 self.pending_editor_focus = true;
@@ -6111,6 +6114,7 @@ impl eframe::App for VeloPadApp {
                     };
                     let mut preview_close = false;
                     let mut preview_export = false;
+                    let mut preview_copied_rich = false;
                     let mut new_ratio: Option<f32> = None;
 
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -6169,6 +6173,7 @@ impl eframe::App for VeloPadApp {
                                 );
                                 preview_close = act.close;
                                 preview_export = act.export_html;
+                                preview_copied_rich = act.copied_rich;
                             },
                         );
                     });
@@ -6177,6 +6182,9 @@ impl eframe::App for VeloPadApp {
                         self.preview_split_ratio = r;
                     }
 
+                    if preview_copied_rich {
+                        self.status_message = "Copied rich text (RTF) to clipboard".to_string();
+                    }
                     if preview_close {
                         self.show_markdown_preview = false;
                     }

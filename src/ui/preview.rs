@@ -2,7 +2,9 @@ use crate::core::mermaid::{
     looks_like_mermaid, parse_mermaid, ClassDiagram, EdgeStyle, FlowDir, FlowchartDiagram,
     MermaidDiagram, NodeShape, PieDiagram, SequenceDiagram,
 };
+use crate::core::rtf::markdown_to_rich_clipboard;
 use crate::i18n::{tx, UiLang};
+use crate::platform::macos_bridge;
 use crate::theme::npp_theme::NppTheme;
 use crate::theme::syntax::SyntaxEngine;
 use egui::text::{LayoutJob, TextFormat};
@@ -17,6 +19,14 @@ use syntect::highlighting::Theme as SynTheme;
 pub struct PreviewAction {
     pub close: bool,
     pub export_html: bool,
+    pub copied_rich: bool,
+}
+
+#[derive(Clone, Default)]
+struct PreviewDragSelection {
+    anchor_idx: Option<usize>,
+    head_idx: Option<usize>,
+    dragging: bool,
 }
 
 pub fn render_markdown_mermaid_pane(
@@ -33,7 +43,15 @@ pub fn render_markdown_mermaid_pane(
     let mut action = PreviewAction {
         close: false,
         export_html: false,
+        copied_rich: false,
     };
+
+    let sel_id = egui::Id::new("velopad_md_preview_sel_state");
+    let mut prev_sel = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<PreviewDragSelection>(sel_id))
+        .unwrap_or_default();
+    let mut trigger_copy_rtf_btn = false;
 
     let bg = theme.editor_bg.to_color32();
     let fg = theme.editor_fg.to_color32();
@@ -61,6 +79,14 @@ pub fn render_markdown_mermaid_pane(
                         action.export_html = true;
                     }
                     ui.add_space(4.0);
+                    if ui
+                        .small_button("Copy RTF")
+                        .on_hover_text(tx(lang, "Copy as Rich Text (RTF) for Word / Pages"))
+                        .clicked()
+                    {
+                        trigger_copy_rtf_btn = true;
+                    }
+                    ui.add_space(4.0);
                     if ui.small_button("+").clicked() {
                         *zoom = (*zoom + 0.1).min(2.0);
                     }
@@ -75,11 +101,15 @@ pub fn render_markdown_mermaid_pane(
     let is_pure_mermaid = matches!(file_ext, Some("mmd") | Some("mermaid"))
         || (!source.contains("```") && looks_like_mermaid(source));
 
+    let mut rendered_blocks: Vec<(Rect, std::ops::Range<usize>)> = Vec::new();
+    let mut body_rect = Rect::NOTHING;
+
     Frame::none()
         .fill(bg)
         .inner_margin(Margin::symmetric(18.0, 14.0))
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
+            body_rect = ui.max_rect();
             ScrollArea::both()
                 .id_salt("md_mermaid_preview_scroll")
                 .auto_shrink([false, false])
@@ -88,11 +118,159 @@ pub fn render_markdown_mermaid_pane(
                         let diagram = parse_mermaid(source);
                         render_mermaid_card(ui, &diagram, theme, *zoom);
                     } else {
-                        render_markdown_document(ui, source, theme, syntax, syn_theme, *zoom, fg, accent, border, muted);
+                        render_markdown_document(
+                            ui,
+                            source,
+                            theme,
+                            syntax,
+                            syn_theme,
+                            *zoom,
+                            fg,
+                            accent,
+                            border,
+                            muted,
+                            &mut rendered_blocks,
+                        );
                     }
+
+                    // Paint translucent highlight over selected preview blocks
+                    if let (Some(a), Some(b)) = (prev_sel.anchor_idx, prev_sel.head_idx) {
+                        if !rendered_blocks.is_empty() {
+                            let lo = a.min(b).min(rendered_blocks.len() - 1);
+                            let hi = a.max(b).min(rendered_blocks.len() - 1);
+                            let sel_bg = theme.selection_bg.to_color32();
+                            let hl = Color32::from_rgba_unmultiplied(
+                                sel_bg.r(),
+                                sel_bg.g(),
+                                sel_bg.b(),
+                                105,
+                            );
+                            for (r, _) in &rendered_blocks[lo..=hi] {
+                                ui.painter().rect_filled(r.expand(2.0), Rounding::same(4.0), hl);
+                            }
+                        }
+                    }
+
                     ui.add_space(28.0);
                 });
         });
+
+    // Handle drag selection in Preview pane
+    if !is_pure_mermaid && !rendered_blocks.is_empty() {
+        let (pressed, down, released, pos_opt) = ui.ctx().input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.primary_released(),
+                i.pointer.interact_pos(),
+            )
+        });
+        let hit_block = |pos: Pos2| -> Option<usize> {
+            rendered_blocks
+                .iter()
+                .position(|(r, _)| pos.y >= r.top() && pos.y <= r.bottom())
+                .or_else(|| {
+                    if pos.y < rendered_blocks[0].0.top() {
+                        Some(0)
+                    } else if pos.y > rendered_blocks.last().unwrap().0.bottom() {
+                        Some(rendered_blocks.len() - 1)
+                    } else {
+                        rendered_blocks
+                            .iter()
+                            .enumerate()
+                            .min_by(|(_, (ra, _)), (_, (rb, _))| {
+                                (pos.y - ra.center().y)
+                                    .abs()
+                                    .total_cmp(&(pos.y - rb.center().y).abs())
+                            })
+                            .map(|(idx, _)| idx)
+                    }
+                })
+        };
+
+        if let Some(pos) = pos_opt {
+            if pressed && body_rect.contains(pos) {
+                if let Some(idx) = hit_block(pos) {
+                    prev_sel.anchor_idx = Some(idx);
+                    prev_sel.head_idx = Some(idx);
+                    prev_sel.dragging = true;
+                }
+            } else if down && prev_sel.dragging {
+                if let Some(idx) = hit_block(pos) {
+                    prev_sel.head_idx = Some(idx);
+                }
+            }
+        }
+        if released && prev_sel.dragging {
+            prev_sel.dragging = false;
+        }
+
+        // Cmd+C / Event::Copy while Preview has a selection -> copy selected Markdown as RTF + HTML + Plain
+        let has_sel = prev_sel.anchor_idx.is_some() && prev_sel.head_idx.is_some();
+        let mut copy_hotkey = false;
+        let mut clear_sel = false;
+        if has_sel {
+            ui.ctx().input_mut(|i| {
+                let mut rm = Vec::new();
+                for (ei, ev) in i.events.iter().enumerate() {
+                    if matches!(ev, egui::Event::Copy) {
+                        copy_hotkey = true;
+                        rm.push(ei);
+                    }
+                }
+                for ei in rm.into_iter().rev() {
+                    i.events.remove(ei);
+                }
+                if !copy_hotkey && i.consume_key(egui::Modifiers::COMMAND, egui::Key::C) {
+                    copy_hotkey = true;
+                }
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                    clear_sel = true;
+                }
+            });
+        }
+        if clear_sel {
+            prev_sel.anchor_idx = None;
+            prev_sel.head_idx = None;
+            prev_sel.dragging = false;
+        }
+
+        if trigger_copy_rtf_btn || copy_hotkey {
+            let md_slice: &str = if let (Some(a), Some(b)) = (prev_sel.anchor_idx, prev_sel.head_idx)
+            {
+                let lo = a.min(b).min(rendered_blocks.len() - 1);
+                let hi = a.max(b).min(rendered_blocks.len() - 1);
+                let byte_lo = rendered_blocks[lo..=hi]
+                    .iter()
+                    .map(|(_, rng)| rng.start)
+                    .min()
+                    .unwrap_or(0)
+                    .min(source.len());
+                let byte_hi = rendered_blocks[lo..=hi]
+                    .iter()
+                    .map(|(_, rng)| rng.end)
+                    .max()
+                    .unwrap_or(source.len())
+                    .min(source.len());
+                if byte_lo < byte_hi && source.is_char_boundary(byte_lo) && source.is_char_boundary(byte_hi) {
+                    &source[byte_lo..byte_hi]
+                } else {
+                    source
+                }
+            } else {
+                source
+            };
+            let payload = markdown_to_rich_clipboard(md_slice);
+            macos_bridge::copy_rich_clipboard(&payload.rtf, &payload.html, &payload.plain);
+            action.copied_rich = true;
+        }
+    } else if trigger_copy_rtf_btn {
+        let payload = markdown_to_rich_clipboard(source);
+        macos_bridge::copy_rich_clipboard(&payload.rtf, &payload.html, &payload.plain);
+        action.copied_rich = true;
+    }
+
+    ui.ctx().data_mut(|d| d.insert_temp(sel_id, prev_sel));
 
     action
 }
@@ -121,13 +299,19 @@ fn render_markdown_document(
     accent: Color32,
     border: Color32,
     muted: Color32,
+    rendered_blocks: &mut Vec<(Rect, std::ops::Range<usize>)>,
 ) {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_TASKLISTS);
 
-    let parser = Parser::new_ext(md, opts);
+    let parser = Parser::new_ext(md, opts).into_offset_iter();
+    let pane_left = ui.cursor().min.x;
+    let pane_right = pane_left + ui.available_width().max(160.0);
+    let mut top_depth: usize = 0;
+    let mut cur_top_y: f32 = ui.cursor().min.y;
+    let mut cur_top_byte_start: usize = 0;
     let base_sz = 14.0 * zoom;
 
     let mut runs: Vec<InlineRun> = Vec::new();
@@ -391,7 +575,20 @@ fn render_markdown_document(
         (None, false)
     };
 
-    for ev in parser {
+    for (ev, range) in parser {
+        let is_start = matches!(ev, Event::Start(_));
+        let is_end = matches!(ev, Event::End(_));
+        let is_rule = matches!(ev, Event::Rule);
+        if is_start {
+            if top_depth == 0 {
+                cur_top_y = ui.cursor().min.y;
+                cur_top_byte_start = range.start;
+            }
+            top_depth += 1;
+        } else if is_rule && top_depth == 0 {
+            cur_top_y = ui.cursor().min.y;
+            cur_top_byte_start = range.start;
+        }
         match ev {
             Event::Start(tag) => match tag {
                 Tag::Heading { level, .. } => {
@@ -625,6 +822,22 @@ fn render_markdown_document(
                 pending_task = Some(checked);
             }
             _ => {}
+        }
+        if is_end {
+            top_depth = top_depth.saturating_sub(1);
+            if top_depth == 0 {
+                let y_end = ui.cursor().min.y.max(cur_top_y + 16.0);
+                rendered_blocks.push((
+                    Rect::from_min_max(pos2(pane_left, cur_top_y), pos2(pane_right, y_end)),
+                    cur_top_byte_start..range.end,
+                ));
+            }
+        } else if is_rule && top_depth == 0 {
+            let y_end = ui.cursor().min.y.max(cur_top_y + 12.0);
+            rendered_blocks.push((
+                Rect::from_min_max(pos2(pane_left, cur_top_y), pos2(pane_right, y_end)),
+                cur_top_byte_start..range.end,
+            ));
         }
     }
     flush_runs(ui, &mut runs, heading_lvl, blockquote_depth, list_stack.len(), None, None, false);

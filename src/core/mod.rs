@@ -2,6 +2,7 @@ pub mod document;
 pub mod encoding;
 pub mod macro_engine;
 pub mod mermaid;
+pub mod rtf;
 pub mod search;
 pub mod split_layout;
 pub mod tools;

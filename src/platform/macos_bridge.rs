@@ -81,6 +81,14 @@ mod imp {
         fn velopad_reveal_in_finder(utf8_path: *const c_char);
         fn velopad_trash_file(utf8_path: *const c_char) -> c_int;
         fn velopad_detect_macos_lang(buf: *mut c_char, buf_len: c_int);
+        fn velopad_copy_rich_clipboard(
+            rtf_utf8: *const c_char,
+            rtf_len: usize,
+            html_utf8: *const c_char,
+            html_len: usize,
+            plain_utf8: *const c_char,
+            plain_len: usize,
+        ) -> c_int;
     }
 
     #[no_mangle]
@@ -139,6 +147,20 @@ mod imp {
             Some(s)
         }
     }
+
+    pub fn copy_rich_clipboard(rtf: &str, html: &str, plain: &str) -> bool {
+        let ok = unsafe {
+            velopad_copy_rich_clipboard(
+                rtf.as_ptr() as *const c_char,
+                rtf.len(),
+                html.as_ptr() as *const c_char,
+                html.len(),
+                plain.as_ptr() as *const c_char,
+                plain.len(),
+            )
+        };
+        ok != 0
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -160,6 +182,13 @@ mod imp {
             .or_else(|_| std::env::var("LANG"))
             .ok()
     }
+
+    pub fn copy_rich_clipboard(_rtf: &str, _html: &str, plain: &str) -> bool {
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            return cb.set_text(plain.to_string()).is_ok();
+        }
+        false
+    }
 }
 
 pub fn install_open_handler() {
@@ -180,4 +209,9 @@ pub fn trash_file(path: &Path) -> bool {
 
 pub fn detect_system_lang() -> Option<String> {
     imp::detect_system_lang()
+}
+
+/// Write RTF + HTML + plain text simultaneously to the system clipboard (macOS NSPasteboard).
+pub fn copy_rich_clipboard(rtf: &str, html: &str, plain: &str) -> bool {
+    imp::copy_rich_clipboard(rtf, html, plain)
 }
