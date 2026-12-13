@@ -2,8 +2,7 @@ use crate::i18n::{tx, UiLang};
 use crate::storage::config::{save_settings, ProxyMode, ProxySettings};
 use crate::ui::app::VeloPadApp;
 use crate::ui::fonts::{configure_fonts, monospace_font_names, SYSTEM_FONT_LABEL};
-use crate::ui::icons::{paint_icon, IconKind};
-use egui::{vec2, Align, Align2, Button, ComboBox, Grid, Id, Layout, ScrollArea, Slider, TextEdit};
+use egui::{Align, Align2, ComboBox, Grid, Id, Layout, ScrollArea, Slider, TextEdit};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum PreferencesCategory {
@@ -24,13 +23,13 @@ impl PreferencesCategory {
         Self::UpdatesAndNetwork,
     ];
 
-    fn presentation(self) -> (&'static str, IconKind) {
+    fn label(self) -> &'static str {
         match self {
-            Self::Appearance => ("Appearance", IconKind::Palette),
-            Self::Editing => ("Editing", IconKind::Wysiwyg),
-            Self::EditorDisplay => ("Editor Display", IconKind::ShowSymbols),
-            Self::SessionAndBackup => ("Session and Backup", IconKind::SaveAll),
-            Self::UpdatesAndNetwork => ("Updates and Network", IconKind::Find),
+            Self::Appearance => "Appearance",
+            Self::Editing => "Editing",
+            Self::EditorDisplay => "Editor Display",
+            Self::SessionAndBackup => "Session and Backup",
+            Self::UpdatesAndNetwork => "Updates and Network",
         }
     }
 }
@@ -42,66 +41,16 @@ pub(super) fn render_preferences(app: &mut VeloPadApp, ctx: &egui::Context) {
 
     let lang = app.ui_lang();
     let tr = app.t();
-    let accent = app.active_theme().tab_accent.to_color32();
-    let muted = app.active_theme().text_muted.to_color32();
     let mut open = true;
     let mut close_now = false;
 
-    egui::Window::new(tr.dlg_prefs_title)
-        .id(Id::new("preferences"))
+    preferences_window(ctx, tr.dlg_prefs_title)
         .open(&mut open)
-        .collapsible(false)
-        .auto_sized()
-        .default_width(640.0)
-        .min_width(640.0)
-        .pivot(Align2::CENTER_CENTER)
-        .default_pos(ctx.screen_rect().center())
         .show(ctx, |ui| {
-            ui.horizontal_top(|ui| {
-                let sidebar_width = 166.0;
-                ui.allocate_ui_with_layout(
-                    vec2(sidebar_width, 0.0),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        ui.set_width(sidebar_width);
-                        for item in PreferencesCategory::ALL {
-                            let (label, icon) = item.presentation();
-                            ui.horizontal(|ui| {
-                                let (rect, _) =
-                                    ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
-                                let selected = category == item;
-                                let color = if selected { accent } else { muted };
-                                paint_icon(ui.painter(), rect, icon, color, accent);
-                                let width = ui.available_width();
-                                if ui
-                                    .add_sized(
-                                        [width, 26.0],
-                                        Button::new(tx(lang, label)).selected(selected).wrap(),
-                                    )
-                                    .clicked()
-                                {
-                                    category = item;
-                                }
-                            });
-                        }
-                    },
-                );
-                ui.add_space(12.0);
-                let details_width = ui.available_width();
-                ui.vertical(|ui| {
-                    ui.set_width(details_width);
-                    let (label, _) = category.presentation();
-                    ui.heading(tx(lang, label));
-                    ui.add_space(8.0);
-                    ScrollArea::vertical()
-                        .id_salt(label)
-                        .max_height(255.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| show_category(ui, app, ctx, category));
-                });
+            show_sections(ui, lang, &mut category, |ui, category| {
+                show_category(ui, app, ctx, category);
             });
-            ui.separator();
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            show_actions(ui, |ui| {
                 if ui.button(tr.dlg_save_prefs).clicked() {
                     save_settings(&app.settings);
                     app.status_message = tx(lang, "Preferences saved.").to_string();
@@ -117,6 +66,50 @@ pub(super) fn render_preferences(app: &mut VeloPadApp, ctx: &egui::Context) {
         });
 
     app.preferences_category = (open && !close_now).then_some(category);
+}
+
+fn preferences_window<'open>(ctx: &egui::Context, title: &str) -> egui::Window<'open> {
+    let mut frame = egui::Frame::window(&ctx.style());
+    frame.inner_margin.top = 7.0;
+    frame.inner_margin.bottom = 7.0;
+    egui::Window::new(title)
+        .id(Id::new("preferences"))
+        .frame(frame)
+        .collapsible(false)
+        .auto_sized()
+        .default_width(640.0)
+        .min_width(640.0)
+        .pivot(Align2::CENTER_CENTER)
+        .default_pos(ctx.screen_rect().center())
+}
+
+fn show_sections(
+    ui: &mut egui::Ui,
+    lang: UiLang,
+    category: &mut PreferencesCategory,
+    show_options: impl FnOnce(&mut egui::Ui, PreferencesCategory),
+) {
+    let navigation = ui.horizontal_wrapped(|ui| {
+        for item in PreferencesCategory::ALL {
+            ui.selectable_value(category, item, tx(lang, item.label()));
+        }
+    });
+    ui.add(egui::Separator::default().spacing(1.0));
+
+    // Leave room for the navigation, title bar and save button.
+    let max_height =
+        (ui.ctx().screen_rect().height() - navigation.response.rect.height() - 120.0).max(60.0);
+    ScrollArea::vertical()
+        .id_salt(category.label())
+        .max_height(max_height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| show_options(ui, *category));
+}
+
+fn show_actions(ui: &mut egui::Ui, add_buttons: impl FnOnce(&mut egui::Ui)) {
+    ui.add(egui::Separator::default().spacing(1.0));
+    // Top-align the buttons so the footer doesn't use the remaining window height.
+    ui.with_layout(Layout::right_to_left(Align::Min), add_buttons);
 }
 
 fn show_category(
@@ -331,4 +324,69 @@ fn show_proxy(ui: &mut egui::Ui, proxy: &mut ProxySettings, lang: UiLang) {
                 ui.end_row();
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dialog_shrinks_after_switching_to_a_short_category() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 480.0));
+        let ctx = egui::Context::default();
+        configure_fonts(&ctx, None);
+        ctx.style_mut(|style| {
+            style.spacing.button_padding = egui::vec2(12.0, 5.0);
+            style.spacing.item_spacing = egui::vec2(8.0, 7.0);
+            style.spacing.window_margin = egui::Margin::same(14.0);
+        });
+
+        for &lang in UiLang::all() {
+            let measure = |mut category, rows| {
+                let mut height = 0.0;
+                let mut open = true;
+                for _ in 0..3 {
+                    let _ = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            height = preferences_window(ctx, crate::i18n::tr(lang).dlg_prefs_title)
+                                .open(&mut open)
+                                .show(ctx, |ui| {
+                                    show_sections(ui, lang, &mut category, |ui, _| {
+                                        for _ in 0..rows {
+                                            let mut enabled = false;
+                                            ui.checkbox(&mut enabled, "Preference");
+                                        }
+                                    });
+                                    show_actions(ui, |ui| {
+                                        let _ = ui.button("Save Preferences");
+                                    });
+                                })
+                                .unwrap()
+                                .response
+                                .rect
+                                .height();
+                        },
+                    );
+                }
+                height
+            };
+
+            let compact = measure(PreferencesCategory::SessionAndBackup, 2);
+            let editor = measure(PreferencesCategory::EditorDisplay, 10);
+            let long = measure(PreferencesCategory::UpdatesAndNetwork, 50);
+            assert!(
+                compact < 180.0,
+                "{lang:?}: compact dialog is {compact} points high"
+            );
+            assert!(
+                compact < editor && editor < long && long <= screen.height(),
+                "{lang:?}: measured heights {compact}, {editor}, {long}"
+            );
+            assert_eq!(measure(PreferencesCategory::SessionAndBackup, 2), compact);
+        }
+    }
 }
