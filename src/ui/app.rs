@@ -12,7 +12,8 @@ use crate::core::tools::{
     url_encode, xml_minify, xml_pretty,
 };
 use crate::core::updater::{
-    check_latest_release_sync, download_and_prepare_install, ReleaseInfo, UpdateEvent, UpdateState,
+    check_latest_release_sync, download_and_prepare_install, is_newer_version, ReleaseInfo,
+    UpdateEvent, UpdateState, CURRENT_VERSION,
 };
 use crate::i18n::{tr, Tr, UiLang};
 use crate::platform::macos_bridge;
@@ -172,6 +173,15 @@ impl VeloPadApp {
         macos_bridge::attach_delegate_open_methods();
 
         let mut settings = load_settings();
+        // Resume automatic checks once the installed version reaches the skipped release.
+        if settings
+            .skipped_update_version
+            .as_deref()
+            .is_some_and(|version| !is_newer_version(CURRENT_VERSION, version))
+        {
+            settings.skipped_update_version = None;
+            save_settings(&settings);
+        }
         if settings.ui_lang.is_none() {
             settings.ui_lang = Some(UiLang::detect_default());
         }
@@ -304,13 +314,16 @@ impl VeloPadApp {
 
         app.last_state_fingerprint = app.compute_state_fingerprint();
         app.apply_theme(&cc.egui_ctx);
-        if app.settings.auto_check_updates {
-            app.start_update_check(true);
-        }
+        app.start_update_check(true);
         app
     }
 
     pub fn start_update_check(&mut self, silent: bool) {
+        if silent
+            && (!self.settings.auto_check_updates || self.settings.skipped_update_version.is_some())
+        {
+            return;
+        }
         if matches!(
             self.update_state,
             UpdateState::Checking | UpdateState::Installing { .. }
@@ -369,15 +382,8 @@ impl VeloPadApp {
                     finished = true;
                     match result {
                         Ok(Some(info)) => {
-                            let skipped = self
-                                .settings
-                                .skipped_update_version
-                                .as_deref()
-                                == Some(info.tag_name.as_str());
-                            self.update_state = UpdateState::Available(info.clone());
-                            if !silent || !skipped {
-                                self.show_update_dialog = true;
-                            }
+                            self.update_state = UpdateState::Available(info);
+                            self.show_update_dialog = true;
                         }
                         Ok(None) => {
                             self.update_state = UpdateState::UpToDate;
