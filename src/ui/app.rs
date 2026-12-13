@@ -29,6 +29,7 @@ use crate::theme::syntax::SyntaxEngine;
 use crate::ui::fonts::configure_fonts;
 use crate::ui::icons::{paint_icon, toolbar_icon_btn, IconKind};
 use crate::ui::panels as ui_panels;
+use crate::ui::preferences::PreferencesCategory;
 use crate::ui::preview::{export_markdown_mermaid_html, render_markdown_mermaid_pane};
 use crate::ui::wysiwyg::{render_wysiwyg_editor, WysiwygState};
 use std::sync::mpsc::{self, Receiver};
@@ -106,7 +107,7 @@ pub struct VeloPadApp {
     pub compare_against_disk: bool,
     pub show_hex_viewer: bool,
     pub show_summary_dialog: bool,
-    pub show_preferences_dialog: bool,
+    pub preferences_category: Option<PreferencesCategory>,
     pub show_about_dialog: bool,
     pub show_markdown_preview: bool,
     pub show_wysiwyg: bool,
@@ -239,7 +240,7 @@ impl VeloPadApp {
             compare_against_disk: true,
             show_hex_viewer: false,
             show_summary_dialog: false,
-            show_preferences_dialog: false,
+            preferences_category: None,
             show_about_dialog: false,
             show_markdown_preview: false,
             show_wysiwyg: false,
@@ -2291,7 +2292,13 @@ impl VeloPadApp {
                 self.pending_editor_focus = true;
             }
             RunCommand => self.show_run_dialog = true,
-            Preferences => self.show_preferences_dialog = !self.show_preferences_dialog,
+            Preferences => {
+                self.preferences_category = if self.preferences_category.is_some() {
+                    None
+                } else {
+                    Some(PreferencesCategory::default())
+                };
+            }
             StyleConfigurator => self.show_style_configurator = !self.show_style_configurator,
             ShortcutMapper => self.show_shortcut_mapper = !self.show_shortcut_mapper,
         }
@@ -3090,7 +3097,8 @@ impl VeloPadApp {
                     // SETTINGS (Preferences, Style Configurator, Localization!)
                     ui.menu_button(t.menu_settings, |ui| {
                         if ui.button(t.settings_prefs).clicked() {
-                            self.show_preferences_dialog = true;
+                            self.preferences_category
+                                .get_or_insert_with(PreferencesCategory::default);
                             ui.close_menu();
                         }
                         if ui.button(t.settings_style_config).clicked() {

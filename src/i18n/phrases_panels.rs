@@ -127,6 +127,11 @@ pub const PHRASES_PANELS: &[Phrase] = &[
     ("{0} chars / {1} lines", "{0}자 / {1}줄", "{0}文字 / {1}行", "{0} 字符 / {1} 行"),
 
     // Preferences
+    ("Appearance", "모양", "外観", "外观"),
+    ("Editing", "편집", "編集", "编辑"),
+    ("Editor Display", "편집기 표시", "エディター表示", "编辑器显示"),
+    ("Session and Backup", "세션 및 백업", "セッションとバックアップ", "会话与备份"),
+    ("Updates and Network", "업데이트 및 네트워크", "更新とネットワーク", "更新与网络"),
     ("Editor Font Size:", "에디터 글꼴 크기:", "エディタフォントサイズ:", "编辑器字号:"),
     ("Line Spacing:", "줄 간격:", "行間:", "行距:"),
     ("Editor Font:", "에디터 글꼴:", "エディタフォント:", "编辑器字体:"),

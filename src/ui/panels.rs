@@ -5,7 +5,7 @@ use crate::i18n::{tx, UiLang};
 use crate::storage::shortcuts::{save_shortcuts, ShortcutAction, ShortcutCategory, ShortcutMap};
 use crate::theme::npp_theme::{save_theme_xml, NppColor, NppTheme, NppTokenStyle};
 use crate::ui::app::{FindDialogTab, VeloPadApp};
-use crate::ui::fonts::{configure_fonts, monospace_font_names, SYSTEM_FONT_LABEL};
+use crate::ui::preferences::{render_preferences, PreferencesCategory};
 use egui::{Color32, RichText, ScrollArea, Sense, Vec2};
 use std::path::{Path, PathBuf};
 
@@ -1807,199 +1807,7 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
     }
 
     // 10. Preferences Dialog
-    if app.show_preferences_dialog {
-        let mut open = app.show_preferences_dialog;
-        let mut close_now = false;
-        let mut switch_theme: Option<String> = None;
-        let mut switch_lang: Option<UiLang> = None;
-        let theme_names: Vec<String> = app.themes.iter().map(|t| t.name.clone()).collect();
-        let cur_theme = app.settings.theme_name.clone();
-        let cur_lang = app.ui_lang();
-        let cur_font = if app.settings.font_family.trim().is_empty() {
-            SYSTEM_FONT_LABEL.to_string()
-        } else {
-            app.settings.font_family.clone()
-        };
-        let font_names = monospace_font_names();
-        let mut switch_font: Option<String> = None;
-
-        dlg_window(ctx, tr.dlg_prefs_title)
-            .open(&mut open)
-            .collapsible(false)
-            .default_width(440.0)
-            .show(ctx, |ui| {
-                egui::Grid::new("prefs_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label(tr.settings_ui_lang);
-                        egui::ComboBox::from_id_salt("pref_lang_combo")
-                            .width(210.0)
-                            .selected_text(cur_lang.label())
-                            .show_ui(ui, |ui| {
-                                for &l in UiLang::all() {
-                                    if ui.selectable_label(cur_lang == l, l.label()).clicked() {
-                                        switch_lang = Some(l);
-                                    }
-                                }
-                            });
-                        ui.end_row();
-
-                        ui.label(tr.dlg_select_theme);
-                        egui::ComboBox::from_id_salt("pref_theme_combo")
-                            .width(210.0)
-                            .selected_text(&cur_theme)
-                            .show_ui(ui, |ui| {
-                                for name in &theme_names {
-                                    if ui.selectable_label(*name == cur_theme, name).clicked() {
-                                        switch_theme = Some(name.clone());
-                                    }
-                                }
-                            });
-                        ui.end_row();
-
-                        ui.label(tx(lang, "Editor Font Size:"));
-                        ui.add(egui::Slider::new(&mut app.settings.font_size, 9.0..=32.0));
-                        ui.end_row();
-
-                        ui.label(tx(lang, "Line Spacing:"));
-                        ui.add(
-                            egui::Slider::new(&mut app.settings.line_spacing, 1.0..=2.2)
-                                .step_by(0.05)
-                                .fixed_decimals(2),
-                        );
-                        ui.end_row();
-
-                        ui.label(tx(lang, "Editor Font:"));
-                        egui::ComboBox::from_id_salt("pref_font_combo")
-                            .width(210.0)
-                            .selected_text(&cur_font)
-                            .show_ui(ui, |ui| {
-                                for name in &font_names {
-                                    if ui.selectable_label(name == &cur_font, name).clicked() {
-                                        switch_font = Some(name.clone());
-                                    }
-                                }
-                            });
-                        ui.end_row();
-
-                        ui.label(tx(lang, "Tab Width:"));
-                        ui.add(egui::Slider::new(&mut app.settings.tab_width, 1..=16));
-                        ui.end_row();
-
-                        ui.label(tx(lang, "Vertical Edge Column:"));
-                        ui.add(egui::Slider::new(&mut app.settings.edge_column, 40..=200));
-                        ui.end_row();
-                    });
-                ui.separator();
-                ui.checkbox(&mut app.settings.replace_tab_by_space, tx(lang, "Replace Tab by Spaces"));
-                ui.checkbox(&mut app.settings.auto_indent, tx(lang, "Auto-Indent on Enter"));
-                ui.checkbox(&mut app.settings.auto_close_brackets, tx(lang, "Auto-Close Brackets & Quotes"));
-                ui.checkbox(&mut app.settings.word_wrap, tr.view_word_wrap);
-                ui.checkbox(&mut app.settings.show_line_numbers, tx(lang, "Show Line Numbers Gutter"));
-                ui.checkbox(&mut app.settings.show_indent_guide, tx(lang, "Show Indent Guides"));
-                ui.checkbox(&mut app.settings.highlight_current_line, tr.view_highlight_cur_line);
-                ui.checkbox(&mut app.settings.smart_highlighting, tr.view_smart_highlight);
-                ui.checkbox(&mut app.settings.show_edge_line, tr.view_edge_guide);
-                ui.checkbox(&mut app.settings.show_whitespace, tr.view_show_ws);
-                ui.checkbox(&mut app.settings.show_eol, tr.view_show_eol);
-                ui.checkbox(&mut app.settings.restore_session, tx(lang, "Remember Current Session for Next Launch"));
-                ui.checkbox(&mut app.settings.auto_backup, tx(lang, "Enable Session Snapshot & Periodic Backup"));
-                ui.checkbox(&mut app.settings.auto_check_updates, tx(lang, "Check for Updates Automatically on Startup"));
-                ui.separator();
-                ui.strong(tx(lang, "Network Proxy"));
-                {
-                    use crate::storage::config::ProxyMode;
-                    let mode_label = |m: ProxyMode| match m {
-                        ProxyMode::System => tx(lang, "System Proxy (Auto)"),
-                        ProxyMode::None => tx(lang, "No Proxy (Direct)"),
-                        ProxyMode::Manual => tx(lang, "Manual Proxy"),
-                    };
-                    egui::Grid::new("prefs_proxy_grid")
-                        .num_columns(2)
-                        .spacing([12.0, 6.0])
-                        .show(ui, |ui| {
-                            ui.label(tx(lang, "Proxy Mode:"));
-                            egui::ComboBox::from_id_salt("pref_proxy_mode_combo")
-                                .width(220.0)
-                                .selected_text(mode_label(app.settings.proxy.mode))
-                                .show_ui(ui, |ui| {
-                                    for m in [ProxyMode::System, ProxyMode::None, ProxyMode::Manual]
-                                    {
-                                        ui.selectable_value(
-                                            &mut app.settings.proxy.mode,
-                                            m,
-                                            mode_label(m),
-                                        );
-                                    }
-                                });
-                            ui.end_row();
-
-                            if app.settings.proxy.mode == ProxyMode::Manual {
-                                ui.label(tx(lang, "Proxy URL:"));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut app.settings.proxy.url)
-                                        .desired_width(220.0)
-                                        .hint_text("http://proxy.company.com:8080"),
-                                );
-                                ui.end_row();
-
-                                ui.label(tx(lang, "Username (Optional):"));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut app.settings.proxy.username)
-                                        .desired_width(220.0),
-                                );
-                                ui.end_row();
-
-                                ui.label(tx(lang, "Password (Optional):"));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut app.settings.proxy.password)
-                                        .password(true)
-                                        .desired_width(220.0),
-                                );
-                                ui.end_row();
-
-                                ui.label(tx(lang, "No Proxy (Optional):"));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut app.settings.proxy.no_proxy)
-                                        .desired_width(220.0)
-                                        .hint_text("localhost,127.0.0.1"),
-                                );
-                                ui.end_row();
-                            }
-                        });
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button(tr.dlg_save_prefs).clicked() {
-                        crate::storage::config::save_settings(&app.settings);
-                        app.status_message = tx(lang, "Preferences saved.").to_string();
-                        close_now = true;
-                    }
-                    if ui.button(tr.settings_style_config).clicked() {
-                        app.show_style_configurator = true;
-                        close_now = true;
-                    }
-                });
-            });
-        if let Some(l) = switch_lang {
-            app.set_ui_lang(l);
-        }
-        if let Some(name) = switch_theme {
-            app.select_theme_by_name(&name, ctx);
-        }
-        if let Some(name) = switch_font {
-            app.settings.font_family = if name == SYSTEM_FONT_LABEL {
-                String::new()
-            } else {
-                name.clone()
-            };
-            configure_fonts(ctx, Some(&app.settings.font_family));
-            crate::storage::config::save_settings(&app.settings);
-            app.status_message = format!("Editor font: {}", name);
-        }
-        app.show_preferences_dialog = open && !close_now;
-    }
+    render_preferences(app, ctx);
 
     // 11. About & Finder Guide Dialog
     if app.show_about_dialog {
@@ -2197,7 +2005,7 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
             app.start_update_check(false);
         }
         if do_open_proxy_prefs {
-            app.show_preferences_dialog = true;
+            app.preferences_category = Some(PreferencesCategory::UpdatesAndNetwork);
         }
         if let Some(info) = do_install {
             app.start_update_install(info);
