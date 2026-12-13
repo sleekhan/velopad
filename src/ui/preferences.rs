@@ -96,7 +96,7 @@ pub(super) fn render_preferences(app: &mut VeloPadApp, ctx: &egui::Context) {
                     ScrollArea::vertical()
                         .id_salt(label)
                         .max_height(255.0)
-                        .auto_shrink([false, false])
+                        .auto_shrink([false, true])
                         .show(ui, |ui| show_category(ui, app, ctx, category));
                 });
             });
