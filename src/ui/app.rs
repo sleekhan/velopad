@@ -29,6 +29,7 @@ use crate::theme::npp_theme::{builtin_themes, load_all_themes, save_theme_xml, N
 use crate::theme::syntax::SyntaxEngine;
 use crate::ui::fonts::configure_fonts;
 use crate::ui::icons::{paint_icon, toolbar_icon_btn, IconKind};
+use crate::ui::normalize_path_label;
 use crate::ui::panels as ui_panels;
 use crate::ui::preferences::PreferencesCategory;
 use crate::ui::preview::{export_markdown_mermaid_html, render_markdown_mermaid_pane};
@@ -2423,7 +2424,10 @@ impl VeloPadApp {
                                 ui.weak("(Empty)");
                             } else {
                                 for p in &recent {
-                                    if ui.button(p.display().to_string()).clicked() {
+                                    if ui
+                                        .button(normalize_path_label(&p.to_string_lossy()))
+                                        .clicked()
+                                    {
                                         self.open_file_path(p);
                                         ui.close_menu();
                                     }
@@ -3826,12 +3830,13 @@ impl VeloPadApp {
                             ui.spacing_mut().item_spacing.x = 2.0;
                             for (i, doc) in docs.iter().enumerate() {
                                 let selected = i == active_idx;
+                                let title = normalize_path_label(&doc.title);
                                 let title_str = if doc.pinned {
-                                    format!("[P] {}", doc.title)
+                                    format!("[P] {}", title)
                                 } else if doc.read_only {
-                                    format!("[RO] {}", doc.title)
+                                    format!("[RO] {}", title)
                                 } else {
-                                    doc.title.clone()
+                                    title.into_owned()
                                 };
                                 let title_w = (title_str.chars().count() as f32 * 7.4).clamp(52.0, 200.0);
                                 let tab_w = title_w + (if doc.is_dirty { 14.0 } else { 0.0 }) + (if doc.pinned { 18.0 } else { 32.0 });
@@ -6149,7 +6154,7 @@ impl eframe::App for VeloPadApp {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| d.title.clone());
-            format!("{}{} — VeloPad", star, full)
+            format!("{}{} — VeloPad", star, normalize_path_label(&full))
         };
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(win_title));
 

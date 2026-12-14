@@ -3060,6 +3060,7 @@ dependencies = [
  "encoding_rs",
  "globset",
  "hex",
+ "icu_normalizer",
  "image",
  "md-5",
  "pulldown-cmark",

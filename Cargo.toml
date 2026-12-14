@@ -20,6 +20,7 @@ regex = "1.11"
 similar = "2.6"
 walkdir = "2.5"
 globset = "0.4"
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 rfd = "0.15"

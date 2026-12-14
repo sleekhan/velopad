@@ -5,6 +5,7 @@ use crate::i18n::{tx, UiLang};
 use crate::storage::shortcuts::{save_shortcuts, ShortcutAction, ShortcutCategory, ShortcutMap};
 use crate::theme::npp_theme::{save_theme_xml, NppColor, NppTheme, NppTokenStyle};
 use crate::ui::app::{FindDialogTab, VeloPadApp};
+use crate::ui::normalize_path_label;
 use crate::ui::preferences::{render_preferences, PreferencesCategory};
 use egui::{Color32, RichText, ScrollArea, Sense, Vec2};
 use std::path::{Path, PathBuf};
@@ -115,6 +116,7 @@ pub fn render_left_panels(app: &mut VeloPadApp, ctx: &egui::Context) {
                         ui.set_min_width(ui.available_width());
                         if let Some(root_path) = root {
                             let filter = app.workspace_filter.to_lowercase();
+                            let filter = normalize_path_label(&filter);
                             render_dir_tree(ui, &root_path, &filter, 0, accent, muted, &mut file_to_open);
                         } else {
                             ui.add_space(8.0);
@@ -169,7 +171,8 @@ pub fn render_left_panels(app: &mut VeloPadApp, ctx: &egui::Context) {
                                     let is_active =
                                         app.active_pane_id == *pane_id && i == pane.active;
                                     let marker = if doc.is_dirty { "* " } else { "  " };
-                                    let label = format!("{}{}", marker, doc.title);
+                                    let label =
+                                        format!("{}{}", marker, normalize_path_label(&doc.title));
                                     if ui.selectable_label(is_active, label).clicked() {
                                         select_idx = Some((*pane_id, i));
                                     }
@@ -231,7 +234,8 @@ fn render_dir_tree(
     let mut dirs = Vec::new();
     let mut files = Vec::new();
     for entry in read_dir.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
+        let file_name = entry.file_name();
+        let name = normalize_path_label(&file_name.to_string_lossy()).into_owned();
         if name.starts_with('.') || name == "target" || name == "node_modules" {
             continue;
         }
@@ -258,8 +262,9 @@ fn render_dir_tree(
 
     for (name, path) in files {
         if ui
-            .selectable_label(false, &name)
-            .on_hover_text(path.display().to_string())
+            .push_id(&path, |ui| ui.selectable_label(false, &name))
+            .inner
+            .on_hover_text(normalize_path_label(&path.to_string_lossy()))
             .clicked()
         {
             *clicked_file = Some(path);
@@ -917,7 +922,7 @@ pub fn render_bottom_panels(app: &mut VeloPadApp, ctx: &egui::Context) {
                                 ui.painter_at(file_clip).text(
                                     egui::pos2(rx0 + 6.0, rcy),
                                     egui::Align2::LEFT_CENTER,
-                                    short_name,
+                                    normalize_path_label(short_name),
                                     file_font.clone(),
                                     accent,
                                 );
@@ -965,7 +970,7 @@ pub fn render_bottom_panels(app: &mut VeloPadApp, ctx: &egui::Context) {
                                     jump_hit = Some(i);
                                 }
                                 if hit.path.is_some() {
-                                    resp.on_hover_text(&hit.title);
+                                    resp.on_hover_text(normalize_path_label(&hit.title));
                                 }
                             }
                         });
@@ -1627,7 +1632,7 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
                 let titles: Vec<String> = app
                     .all_docs()
                     .enumerate()
-                    .map(|(i, d)| format!("#{}: {}", i + 1, d.title))
+                    .map(|(i, d)| format!("#{}: {}", i + 1, normalize_path_label(&d.title)))
                     .collect();
 
                 ui.horizontal(|ui| {
@@ -1739,7 +1744,7 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
                 ui.label(txf(
                     lang,
                     "Document: {0} | Encoding: {1} | {2} bytes (first 64 KB)",
-                    &[&doc.title, &doc.encoding.label(), &bytes.len()],
+                    &[&normalize_path_label(&doc.title), &doc.encoding.label(), &bytes.len()],
                 ));
                 ui.separator();
                 let mut dump = format_hex_dump(&bytes, 65_536);
@@ -1767,13 +1772,13 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
             .show(ctx, |ui| {
                 egui::Grid::new("summary_grid").striped(true).num_columns(2).show(ui, |ui| {
                     ui.strong(tx(lang, "Title:"));
-                    ui.label(&s.title);
+                    ui.label(normalize_path_label(&s.title));
                     ui.end_row();
                     ui.strong(tx(lang, "Full Path:"));
                     ui.label(
                         s.path
                             .as_ref()
-                            .map(|p| p.display().to_string())
+                            .map(|p| normalize_path_label(&p.to_string_lossy()).into_owned())
                             .unwrap_or_else(|| tx(lang, "(Unsaved)").to_string()),
                     );
                     ui.end_row();
@@ -2199,7 +2204,7 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
 
     // 13. Unsaved Changes Close/Quit Confirmation Dialog
     if let Some(doc_id) = app.close_prompt_doc {
-        if let Some(title) = app.doc_by_id(doc_id).map(|d| d.title.clone()) {
+        if let Some(title) = app.doc_by_id(doc_id).map(|d| normalize_path_label(&d.title)) {
             let mut choice: Option<u8> = None;
             dlg_window(ctx, tx(lang, "Unsaved Changes"))
                 .collapsible(false)
@@ -2231,7 +2236,7 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
 
     // 14. External File Modified / Deleted on Disk Prompt (Notepad++ behavior)
     if let Some((doc_id, deleted)) = app.external_prompt {
-        if let Some(title) = app.doc_by_id(doc_id).map(|d| d.title.clone()) {
+        if let Some(title) = app.doc_by_id(doc_id).map(|d| normalize_path_label(&d.title)) {
             let mut action: Option<u8> = None;
             dlg_window(ctx, tx(lang, "File Changed on Disk"))
                 .collapsible(false)
