@@ -5,8 +5,9 @@ use crate::i18n::{tx, UiLang};
 use crate::storage::shortcuts::{save_shortcuts, ShortcutAction, ShortcutCategory, ShortcutMap};
 use crate::theme::npp_theme::{save_theme_xml, NppColor, NppTheme, NppTokenStyle};
 use crate::ui::app::{FindDialogTab, VeloPadApp};
-use crate::ui::normalize_path_label;
+use crate::ui::normalize_display_text;
 use crate::ui::preferences::{render_preferences, PreferencesCategory};
+use crate::ui::text_layout::{layout_hangul, layout_hangul_singleline};
 use egui::{Color32, RichText, ScrollArea, Sense, Vec2};
 use std::path::{Path, PathBuf};
 
@@ -93,6 +94,7 @@ pub fn render_left_panels(app: &mut VeloPadApp, ctx: &egui::Context) {
                 ui.add_space(3.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut app.workspace_filter)
+                        .layouter(&mut layout_hangul_singleline)
                         .desired_width(f32::INFINITY)
                         .hint_text(tx(lang, "Filter files...")),
                 );
@@ -116,7 +118,7 @@ pub fn render_left_panels(app: &mut VeloPadApp, ctx: &egui::Context) {
                         ui.set_min_width(ui.available_width());
                         if let Some(root_path) = root {
                             let filter = app.workspace_filter.to_lowercase();
-                            let filter = normalize_path_label(&filter);
+                            let filter = normalize_display_text(&filter);
                             render_dir_tree(ui, &root_path, &filter, 0, accent, muted, &mut file_to_open);
                         } else {
                             ui.add_space(8.0);
@@ -172,7 +174,7 @@ pub fn render_left_panels(app: &mut VeloPadApp, ctx: &egui::Context) {
                                         app.active_pane_id == *pane_id && i == pane.active;
                                     let marker = if doc.is_dirty { "* " } else { "  " };
                                     let label =
-                                        format!("{}{}", marker, normalize_path_label(&doc.title));
+                                        format!("{}{}", marker, normalize_display_text(&doc.title));
                                     if ui.selectable_label(is_active, label).clicked() {
                                         select_idx = Some((*pane_id, i));
                                     }
@@ -235,7 +237,7 @@ fn render_dir_tree(
     let mut files = Vec::new();
     for entry in read_dir.flatten() {
         let file_name = entry.file_name();
-        let name = normalize_path_label(&file_name.to_string_lossy()).into_owned();
+        let name = normalize_display_text(&file_name.to_string_lossy()).into_owned();
         if name.starts_with('.') || name == "target" || name == "node_modules" {
             continue;
         }
@@ -264,7 +266,7 @@ fn render_dir_tree(
         if ui
             .push_id(&path, |ui| ui.selectable_label(false, &name))
             .inner
-            .on_hover_text(normalize_path_label(&path.to_string_lossy()))
+            .on_hover_text(normalize_display_text(&path.to_string_lossy()))
             .clicked()
         {
             *clicked_file = Some(path);
@@ -450,17 +452,23 @@ pub fn render_right_panels(app: &mut VeloPadApp, ctx: &egui::Context) {
                 ui.add_space(2.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut app.function_filter)
+                        .layouter(&mut layout_hangul_singleline)
                         .desired_width(ui.available_width())
                         .hint_text(tx(lang, "Filter symbols...")),
                 );
                 ui.add_space(4.0);
 
                 let filter = app.function_filter.to_lowercase();
+                let filter = normalize_display_text(&filter);
                 let symbols: Vec<_> = {
                     let doc = app.active_doc();
                     parse_function_list(&doc.text, &doc.language)
                         .into_iter()
-                        .filter(|s| filter.is_empty() || s.name.to_lowercase().contains(&filter))
+                        .filter(|s| {
+                            filter.is_empty()
+                                || normalize_display_text(&s.name.to_lowercase())
+                                    .contains(filter.as_ref())
+                        })
                         .collect()
                 };
 
@@ -572,7 +580,7 @@ pub fn render_right_panels(app: &mut VeloPadApp, ctx: &egui::Context) {
                             ui.painter_at(name_clip).text(
                                 egui::pos2(rx1 + 5.0, rcy),
                                 egui::Align2::LEFT_CENTER,
-                                &sym.name,
+                                normalize_display_text(&sym.name),
                                 name_font.clone(),
                                 fg,
                             );
@@ -633,7 +641,11 @@ pub fn render_right_panels(app: &mut VeloPadApp, ctx: &egui::Context) {
                             ui.colored_label(theme.text_muted.to_color32(), tx(lang, "Copy text to populate history."));
                         }
                         for (idx, item) in app.clipboard_history.iter().enumerate() {
-                            let one_line: String = item.replace('\n', " ").chars().take(36).collect();
+                            let one_line: String = normalize_display_text(item)
+                                .chars()
+                                .take(36)
+                                .map(|c| if c == '\n' { ' ' } else { c })
+                                .collect();
                             if ui
                                 .selectable_label(false, format!("{}. {}", idx + 1, one_line))
                                 .on_hover_text(tx(lang, "Click to insert at cursor"))
@@ -754,6 +766,7 @@ pub fn render_bottom_panels(app: &mut VeloPadApp, ctx: &egui::Context) {
                     ui.label(tx(lang, "Find:"));
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut app.search_query.find_text)
+                            .layouter(&mut layout_hangul_singleline)
                             .desired_width(240.0),
                     );
                     if resp.changed() {
@@ -766,7 +779,10 @@ pub fn render_bottom_panels(app: &mut VeloPadApp, ctx: &egui::Context) {
                         app.action_find_next(true);
                     }
                     ui.checkbox(&mut app.search_query.match_case, tx(lang, "Match case"));
-                    ui.colored_label(theme.text_muted.to_color32(), &app.search_status);
+                    ui.colored_label(
+                        theme.text_muted.to_color32(),
+                        normalize_display_text(&app.search_status),
+                    );
                 });
             });
     }
@@ -922,7 +938,7 @@ pub fn render_bottom_panels(app: &mut VeloPadApp, ctx: &egui::Context) {
                                 ui.painter_at(file_clip).text(
                                     egui::pos2(rx0 + 6.0, rcy),
                                     egui::Align2::LEFT_CENTER,
-                                    normalize_path_label(short_name),
+                                    normalize_display_text(short_name),
                                     file_font.clone(),
                                     accent,
                                 );
@@ -961,7 +977,7 @@ pub fn render_bottom_panels(app: &mut VeloPadApp, ctx: &egui::Context) {
                                 ui.painter_at(prev_clip).text(
                                     egui::pos2(rx3 + 8.0, rcy),
                                     egui::Align2::LEFT_CENTER,
-                                    hit.line_preview.trim_start(),
+                                    normalize_display_text(hit.line_preview.trim_start()),
                                     mono_font.clone(),
                                     fg,
                                 );
@@ -970,7 +986,7 @@ pub fn render_bottom_panels(app: &mut VeloPadApp, ctx: &egui::Context) {
                                     jump_hit = Some(i);
                                 }
                                 if hit.path.is_some() {
-                                    resp.on_hover_text(normalize_path_label(&hit.title));
+                                    resp.on_hover_text(normalize_display_text(&hit.title));
                                 }
                             }
                         });
@@ -986,9 +1002,21 @@ pub fn render_bottom_panels(app: &mut VeloPadApp, ctx: &egui::Context) {
                         .auto_shrink([false, false])
                         .max_height(avail_h)
                         .show(ui, |ui| {
+                            let mut layouter = |ui: &egui::Ui, text: &str, width: f32| {
+                                layout_hangul(
+                                    ui,
+                                    egui::text::LayoutJob::simple(
+                                        text.to_owned(),
+                                        egui::TextStyle::Monospace.resolve(ui.style()),
+                                        ui.visuals().text_color(),
+                                        width,
+                                    ),
+                                )
+                            };
                             ui.add(
                                 egui::TextEdit::multiline(&mut app.run_output)
                                     .font(egui::TextStyle::Monospace)
+                                    .layouter(&mut layouter)
                                     .frame(false)
                                     .desired_rows(1)
                                     .desired_width(f32::INFINITY)
@@ -1061,6 +1089,7 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
                         ui.label(tr.dlg_find_what);
                         let r = ui.add(
                             egui::TextEdit::singleline(&mut app.search_query.find_text)
+                                .layouter(&mut layout_hangul_singleline)
                                 .desired_width(370.0),
                         );
                         if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -1072,6 +1101,7 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
                             ui.label(tr.dlg_replace_with);
                             ui.add(
                                 egui::TextEdit::singleline(&mut app.search_query.replace_text)
+                                    .layouter(&mut layout_hangul_singleline)
                                     .desired_width(370.0),
                             );
                             ui.end_row();
@@ -1081,6 +1111,7 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
                             ui.label(tr.dlg_filters);
                             ui.add(
                                 egui::TextEdit::singleline(&mut app.search_query.filters)
+                                    .layouter(&mut layout_hangul_singleline)
                                     .desired_width(370.0)
                                     .hint_text(tx(lang, "*.rs;*.toml;*.md or *.*")),
                             );
@@ -1090,6 +1121,7 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
                             ui.horizontal(|ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut app.search_query.directory)
+                                        .layouter(&mut layout_hangul_singleline)
                                         .desired_width(295.0),
                                 );
                                 if ui.button(tr.dlg_browse).clicked() {
@@ -1220,7 +1252,7 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
                 if !app.search_status.is_empty() {
                     ui.separator();
                     ui.label(
-                        RichText::new(&app.search_status)
+                        RichText::new(normalize_display_text(&app.search_status))
                             .color(app.active_theme().tab_accent.to_color32()),
                     );
                 }
@@ -1252,10 +1284,13 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
                     ui.strong(tr.dlg_select_theme);
                     egui::ComboBox::from_id_salt("npp_style_theme_combo")
                         .width(210.0)
-                        .selected_text(&current_name)
+                        .selected_text(normalize_display_text(&current_name))
                         .show_ui(ui, |ui| {
                             for name in &theme_names {
-                                if ui.selectable_label(*name == current_name, name).clicked() {
+                                if ui
+                                    .selectable_label(*name == current_name, normalize_display_text(name))
+                                    .clicked()
+                                {
                                     selected_theme_switch = Some(name.clone());
                                 }
                             }
@@ -1463,7 +1498,8 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
                 ui.radio_value(&mut app.column_spec.insert_text_mode, true, tx(lang, "Text to Insert"));
                 ui.add_enabled(
                     app.column_spec.insert_text_mode,
-                    egui::TextEdit::singleline(&mut app.column_spec.text),
+                    egui::TextEdit::singleline(&mut app.column_spec.text)
+                        .layouter(&mut layout_hangul_singleline),
                 );
                 ui.separator();
                 ui.radio_value(&mut app.column_spec.insert_text_mode, false, tx(lang, "Number to Insert"));
@@ -1516,6 +1552,7 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
                 ui.label(tx(lang, "The Program / Shell Command to Run:"));
                 ui.add(
                     egui::TextEdit::singleline(&mut app.run_command_input)
+                        .layouter(&mut layout_hangul_singleline)
                         .desired_width(f32::INFINITY)
                         .hint_text(tx(lang, "e.g. python3 \"$(FULL_CURRENT_PATH)\"")),
                 );
@@ -1580,7 +1617,10 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
                 ui.separator();
                 ui.label(tx(lang, "Save Currently Recorded Macro as:"));
                 ui.horizontal(|ui| {
-                    ui.text_edit_singleline(&mut app.macro_save_name);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.macro_save_name)
+                            .layouter(&mut layout_hangul_singleline),
+                    );
                     if ui.button(tx(lang, "Save")).clicked() {
                         let name = app.macro_save_name.clone();
                         if app.macro_engine.save_current(name) {
@@ -1597,7 +1637,11 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
                     let mut del_saved_idx = None;
                     for (i, m) in app.macro_engine.saved.iter().enumerate() {
                         ui.horizontal(|ui| {
-                            ui.label(txf(lang, "{0} ({1} steps)", &[&m.name, &m.actions.len()]));
+                            ui.label(txf(
+                                lang,
+                                "{0} ({1} steps)",
+                                &[&normalize_display_text(&m.name), &m.actions.len()],
+                            ));
                             if ui.small_button(tx(lang, "Run")).clicked() {
                                 run_saved_idx = Some(i);
                             }
@@ -1632,7 +1676,7 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
                 let titles: Vec<String> = app
                     .all_docs()
                     .enumerate()
-                    .map(|(i, d)| format!("#{}: {}", i + 1, normalize_path_label(&d.title)))
+                    .map(|(i, d)| format!("#{}: {}", i + 1, normalize_display_text(&d.title)))
                     .collect();
 
                 ui.horizontal(|ui| {
@@ -1723,7 +1767,10 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
                         };
                         let l_str = dl.left_line.map(|n| format!("{:4}", n)).unwrap_or_else(|| "    ".into());
                         let r_str = dl.right_line.map(|n| format!("{:4}", n)).unwrap_or_else(|| "    ".into());
-                        let row = format!("{} | {} | {} {}", l_str, r_str, prefix, dl.content);
+                        let row = format!(
+                            "{} | {} | {} {}",
+                            l_str, r_str, prefix, normalize_display_text(&dl.content),
+                        );
                         ui.label(RichText::new(row).monospace().size(12.5).color(fg).background_color(bg));
                     }
                 });
@@ -1744,7 +1791,7 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
                 ui.label(txf(
                     lang,
                     "Document: {0} | Encoding: {1} | {2} bytes (first 64 KB)",
-                    &[&normalize_path_label(&doc.title), &doc.encoding.label(), &bytes.len()],
+                    &[&normalize_display_text(&doc.title), &doc.encoding.label(), &bytes.len()],
                 ));
                 ui.separator();
                 let mut dump = format_hex_dump(&bytes, 65_536);
@@ -1772,13 +1819,13 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
             .show(ctx, |ui| {
                 egui::Grid::new("summary_grid").striped(true).num_columns(2).show(ui, |ui| {
                     ui.strong(tx(lang, "Title:"));
-                    ui.label(normalize_path_label(&s.title));
+                    ui.label(normalize_display_text(&s.title));
                     ui.end_row();
                     ui.strong(tx(lang, "Full Path:"));
                     ui.label(
                         s.path
                             .as_ref()
-                            .map(|p| normalize_path_label(&p.to_string_lossy()).into_owned())
+                            .map(|p| normalize_display_text(&p.to_string_lossy()).into_owned())
                             .unwrap_or_else(|| tx(lang, "(Unsaved)").to_string()),
                     );
                     ui.end_row();
@@ -1933,7 +1980,7 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
                             } else {
                                 info.body.as_str()
                             };
-                            ui.label(notes);
+                            ui.label(normalize_display_text(notes));
                         });
                     ui.separator();
                     ui.horizontal(|ui| {
@@ -1980,7 +2027,9 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
                         lang,
                         "The verified DMG has been opened in Finder. Drag VeloPad.app to Applications to finish updating.",
                     ));
-                    ui.small(RichText::new(path.display().to_string()).color(muted));
+                    ui.small(
+                        RichText::new(normalize_display_text(&path.to_string_lossy())).color(muted),
+                    );
                     ui.add_space(8.0);
                     if ui.button(tx(lang, "Close")).clicked() {
                         close_now = true;
@@ -1989,7 +2038,9 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
                 UpdateState::Error(err) => {
                     ui.heading(tx(lang, "Update Check Failed"));
                     ui.add_space(4.0);
-                    ui.label(RichText::new(err).color(Color32::from_rgb(235, 110, 110)));
+                    ui.label(
+                        RichText::new(normalize_display_text(err)).color(Color32::from_rgb(235, 110, 110)),
+                    );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button(tx(lang, "Retry")).clicked() {
@@ -2088,6 +2139,7 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
                     ui.label(tx(lang, "Filter:"));
                     ui.add(
                         egui::TextEdit::singleline(&mut app.shortcut_filter)
+                            .layouter(&mut layout_hangul_singleline)
                             .desired_width(240.0)
                             .hint_text(tx(lang, "command or shortcut...")),
                     );
@@ -2204,7 +2256,7 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
 
     // 13. Unsaved Changes Close/Quit Confirmation Dialog
     if let Some(doc_id) = app.close_prompt_doc {
-        if let Some(title) = app.doc_by_id(doc_id).map(|d| normalize_path_label(&d.title)) {
+        if let Some(title) = app.doc_by_id(doc_id).map(|d| normalize_display_text(&d.title)) {
             let mut choice: Option<u8> = None;
             dlg_window(ctx, tx(lang, "Unsaved Changes"))
                 .collapsible(false)
@@ -2236,7 +2288,7 @@ pub fn render_dialogs(app: &mut VeloPadApp, ctx: &egui::Context) {
 
     // 14. External File Modified / Deleted on Disk Prompt (Notepad++ behavior)
     if let Some((doc_id, deleted)) = app.external_prompt {
-        if let Some(title) = app.doc_by_id(doc_id).map(|d| normalize_path_label(&d.title)) {
+        if let Some(title) = app.doc_by_id(doc_id).map(|d| normalize_display_text(&d.title)) {
             let mut action: Option<u8> = None;
             dlg_window(ctx, tx(lang, "File Changed on Disk"))
                 .collapsible(false)

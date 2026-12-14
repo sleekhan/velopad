@@ -22,7 +22,9 @@ use crate::i18n::{tx, UiLang};
 use crate::platform::macos_bridge;
 use crate::theme::npp_theme::NppTheme;
 use crate::theme::syntax::SyntaxEngine;
+use crate::ui::normalize_display_text;
 use crate::ui::preview::render_mermaid_card;
+use crate::ui::text_layout::{hangul_singleline_style, layout_hangul, layout_hangul_singleline};
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
 use egui::{
     pos2, vec2, Color32, ColorImage, FontFamily, FontId, Frame, Galley, Id, Key, Margin, Modifiers,
@@ -1052,12 +1054,14 @@ pub fn render_wysiwyg_editor(
                     ui.label(RichText::new("Text:").size(11.5).color(muted));
                     ui.add(
                         TextEdit::singleline(&mut state.link_label)
+                            .layouter(&mut layout_hangul_singleline)
                             .desired_width(140.0)
                             .hint_text("Link text"),
                     );
                     ui.label(RichText::new("URL:").size(11.5).color(muted));
                     let url_resp = ui.add(
                         TextEdit::singleline(&mut state.link_url)
+                            .layouter(&mut layout_hangul_singleline)
                             .desired_width(240.0)
                             .hint_text("https://..."),
                     );
@@ -1123,12 +1127,14 @@ pub fn render_wysiwyg_editor(
                     ui.label(RichText::new("Path / URL:").size(11.5).color(muted));
                     let src_resp = ui.add(
                         TextEdit::singleline(&mut state.image_src)
+                            .layouter(&mut layout_hangul_singleline)
                             .desired_width(240.0)
                             .hint_text("/path/to/image.png or https://..."),
                     );
                     ui.label(RichText::new("Alt:").size(11.5).color(muted));
                     ui.add(
                         TextEdit::singleline(&mut state.image_alt)
+                            .layouter(&mut layout_hangul_singleline)
                             .desired_width(130.0)
                             .hint_text("Caption"),
                     );
@@ -1918,14 +1924,23 @@ fn render_single_block(
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("🖼").size(18.0).color(accent));
                             ui.vertical(|ui| {
+                                let caption = if alt.is_empty() { "Image" } else { &alt };
                                 ui.label(
-                                    RichText::new(if alt.is_empty() { "Image" } else { &alt })
+                                    RichText::new(normalize_display_text(caption))
                                         .strong()
                                         .size(13.0)
                                         .color(fg),
                                 );
-                                ui.label(RichText::new(&src).size(11.5).color(accent));
-                                ui.label(RichText::new(msg).size(11.0).color(muted));
+                                ui.label(
+                                    RichText::new(normalize_display_text(&src))
+                                        .size(11.5)
+                                        .color(accent),
+                                );
+                                ui.label(
+                                    RichText::new(normalize_display_text(&msg))
+                                        .size(11.0)
+                                        .color(muted),
+                                );
                             });
                         });
                     }
@@ -1934,8 +1949,10 @@ fn render_single_block(
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if !read_only {
+                        let mut layouter = hangul_singleline_style(FontId::proportional(12.0 * zoom), muted);
                         let cap_resp = ui.add(
                             TextEdit::singleline(&mut alt)
+                                .layouter(&mut layouter)
                                 .frame(false)
                                 .desired_width((max_w - 110.0).max(160.0))
                                 .font(FontId::proportional(12.0 * zoom))
@@ -1965,7 +1982,11 @@ fn render_single_block(
                             }
                         });
                     } else if !alt.is_empty() {
-                        ui.label(RichText::new(&alt).size(12.0 * zoom).color(muted));
+                        ui.label(
+                            RichText::new(normalize_display_text(&alt))
+                                .size(12.0 * zoom)
+                                .color(muted),
+                        );
                     }
                 });
             });
@@ -2337,8 +2358,10 @@ fn render_single_block(
                                 .color(bar_col),
                         );
                         if is_active && !read_only {
+                            let mut layouter = hangul_singleline_style(FontId::proportional(base_sz), bar_col);
                             let resp = ui.add(
                                 TextEdit::singleline(title)
+                                    .layouter(&mut layouter)
                                     .frame(false)
                                     .desired_width(220.0)
                                     .font(FontId::proportional(base_sz))
@@ -2372,7 +2395,12 @@ fn render_single_block(
                             } else {
                                 title.as_str()
                             };
-                            ui.label(RichText::new(hdr).strong().size(base_sz).color(bar_col));
+                            ui.label(
+                                RichText::new(normalize_display_text(hdr))
+                                    .strong()
+                                    .size(base_sz)
+                                    .color(bar_col),
+                            );
                         }
                     });
                     ui.add_space(4.0);
@@ -2526,7 +2554,7 @@ fn render_single_block(
                                 code_sz,
                                 fg,
                             );
-                            ui.fonts(|f| f.layout_job(job))
+                            layout_hangul(ui, job)
                         };
                         let (changed, g) = render_code_text_edit(
                             ui,
@@ -2555,7 +2583,7 @@ fn render_single_block(
                             12.5 * zoom,
                             fg,
                         );
-                        let galley = ui.fonts(|f| f.layout_job(job));
+                        let galley = layout_hangul(ui, job);
                         let (r, _) = ui.allocate_exact_size(
                             vec2(ui.available_width().max(galley.size().x), galley.size().y.max(18.0)),
                             Sense::hover(),
@@ -2659,7 +2687,7 @@ fn render_single_block(
                                                 }
                                             } else {
                                                 ui.label(
-                                                    RichText::new(&headers[c])
+                                                    RichText::new(normalize_display_text(&headers[c]))
                                                         .strong()
                                                         .size(base_sz * 0.94)
                                                         .color(accent),
@@ -2732,7 +2760,7 @@ fn render_single_block(
                                                     }
                                                 } else {
                                                     ui.label(
-                                                        RichText::new(&row[c])
+                                                        RichText::new(normalize_display_text(&row[c]))
                                                             .size(base_sz * 0.92)
                                                             .color(fg),
                                                     );
@@ -2985,7 +3013,9 @@ fn render_table_cell_edit(
         });
     }
 
+    let mut layouter = hangul_singleline_style(font.clone(), color);
     let out = TextEdit::singleline(cell_text)
+        .layouter(&mut layouter)
         .id(cell_id)
         .frame(false)
         .desired_width(desired_width)
@@ -3032,7 +3062,7 @@ fn render_pure_rich_block(
     let mut job =
         build_pure_rich_job(text, font_size, force_bold, force_strike, base_color, accent, is_dark);
     job.wrap.max_width = wrap_w;
-    let galley = ui.fonts(|f| f.layout_job(job));
+    let galley = layout_hangul(ui, job);
     let min_h = (font_size * 1.35).max(galley.size().y);
     let (rect, _) = ui.allocate_exact_size(vec2(wrap_w, min_h), Sense::hover());
     if !text.is_empty() {
@@ -3191,7 +3221,7 @@ fn render_focused_text_edit(
             is_dark,
         );
         job.wrap.max_width = wrap_width;
-        ui.fonts(|f| f.layout_job(job))
+        layout_hangul(ui, job)
     };
 
     let out = TextEdit::multiline(text)

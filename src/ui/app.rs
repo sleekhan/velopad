@@ -29,10 +29,11 @@ use crate::theme::npp_theme::{builtin_themes, load_all_themes, save_theme_xml, N
 use crate::theme::syntax::SyntaxEngine;
 use crate::ui::fonts::configure_fonts;
 use crate::ui::icons::{paint_icon, toolbar_icon_btn, IconKind};
-use crate::ui::normalize_path_label;
+use crate::ui::normalize_display_text;
 use crate::ui::panels as ui_panels;
 use crate::ui::preferences::PreferencesCategory;
 use crate::ui::preview::{export_markdown_mermaid_html, render_markdown_mermaid_pane};
+use crate::ui::text_layout::layout_hangul;
 use crate::ui::wysiwyg::{render_wysiwyg_editor, WysiwygState};
 use std::sync::mpsc::{self, Receiver};
 use chrono::Local;
@@ -2425,7 +2426,7 @@ impl VeloPadApp {
                             } else {
                                 for p in &recent {
                                     if ui
-                                        .button(normalize_path_label(&p.to_string_lossy()))
+                                        .button(normalize_display_text(&p.to_string_lossy()))
                                         .clicked()
                                     {
                                         self.open_file_path(p);
@@ -3132,7 +3133,10 @@ impl VeloPadApp {
                         let names: Vec<String> = self.themes.iter().map(|th| th.name.clone()).collect();
                         ui.menu_button(t.settings_select_theme, |ui| {
                             for name in names {
-                                if ui.selectable_label(cur_name == name, &name).clicked() {
+                                if ui
+                                    .selectable_label(cur_name == name, normalize_display_text(&name))
+                                    .clicked()
+                                {
                                     switch_theme = Some(name);
                                     ui.close_menu();
                                 }
@@ -3753,7 +3757,9 @@ impl VeloPadApp {
                         if ui
                             .add(
                                 egui::Label::new(
-                                    RichText::new(&self.settings.theme_name).size(11.5).color(t.tab_accent.to_color32()),
+                                    RichText::new(normalize_display_text(&self.settings.theme_name))
+                                        .size(11.5)
+                                        .color(t.tab_accent.to_color32()),
                                 )
                                 .sense(Sense::click()),
                             )
@@ -3778,7 +3784,11 @@ impl VeloPadApp {
                             self.set_ui_lang(l);
                         }
                         status_sep(ui, border);
-                        ui.label(RichText::new(&self.status_message).size(11.5).color(muted));
+                        ui.label(
+                            RichText::new(normalize_display_text(&self.status_message))
+                                .size(11.5)
+                                .color(muted),
+                        );
                     });
                 });
             });
@@ -3830,7 +3840,7 @@ impl VeloPadApp {
                             ui.spacing_mut().item_spacing.x = 2.0;
                             for (i, doc) in docs.iter().enumerate() {
                                 let selected = i == active_idx;
-                                let title = normalize_path_label(&doc.title);
+                                let title = normalize_display_text(&doc.title);
                                 let title_str = if doc.pinned {
                                     format!("[P] {}", title)
                                 } else if doc.read_only {
@@ -4591,7 +4601,7 @@ impl VeloPadApp {
                 }
                 if word_wrap {
                     let mut vis_cols = 0usize;
-                    for c in line.chars() {
+                    for c in normalize_display_text(line).chars() {
                         vis_cols += if c == '\t' {
                             tab_width.max(1)
                         } else if c as u32 > 0x2E80 {
@@ -4742,7 +4752,7 @@ impl VeloPadApp {
                         eol_is_crlf,
                     );
                     job.wrap.max_width = effective_wrap;
-                    ui.fonts(|f| f.layout_job(job))
+                    layout_hangul(ui, job)
                 };
 
                 let text_edit = TextEdit::multiline(&mut doc.text)
@@ -5723,7 +5733,7 @@ impl VeloPadApp {
                             ..Default::default()
                         },
                     );
-                    ui.fonts(|f| f.layout_job(job))
+                    layout_hangul(ui, job)
                 };
 
                 let pre_rc_sel = doc.large_window_selection;
@@ -6154,7 +6164,7 @@ impl eframe::App for VeloPadApp {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| d.title.clone());
-            format!("{}{} — VeloPad", star, normalize_path_label(&full))
+            format!("{}{} — VeloPad", star, normalize_display_text(&full))
         };
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(win_title));
 

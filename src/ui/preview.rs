@@ -7,6 +7,8 @@ use crate::i18n::{tx, UiLang};
 use crate::platform::macos_bridge;
 use crate::theme::npp_theme::NppTheme;
 use crate::theme::syntax::SyntaxEngine;
+use crate::ui::normalize_display_text;
+use crate::ui::text_layout::layout_hangul;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
     pos2, vec2, Align2, Color32, FontId, Frame, Margin, Painter, Pos2, Rect, RichText, Rounding,
@@ -373,7 +375,7 @@ fn render_markdown_document(
 
         let render_body = |ui: &mut Ui| {
             let mut job = LayoutJob::default();
-            job.wrap.max_width = ui.available_width().max(120.0);
+            job.wrap.max_width = ui.available_width();
 
             let mut clicked_url: Option<String> = None;
             for r in runs.iter() {
@@ -433,8 +435,7 @@ fn render_markdown_document(
             }
 
             let resp = ui.add(
-                egui::Label::new(job)
-                    .wrap()
+                egui::Label::new(layout_hangul(ui, job))
                     .sense(if clicked_url.is_some() {
                         Sense::click()
                     } else {
@@ -442,7 +443,7 @@ fn render_markdown_document(
                     }),
             );
             if let Some(url) = clicked_url {
-                if resp.on_hover_text(&url).clicked() {
+                if resp.on_hover_text(normalize_display_text(&url)).clicked() {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                 }
             }
@@ -901,7 +902,7 @@ fn render_code_card(
             ScrollArea::horizontal()
                 .id_salt(egui::Id::new("md_code_blk").with(code.len()).with(lang_hint))
                 .show(ui, |ui| {
-                    ui.label(job);
+                    ui.label(layout_hangul(ui, job));
                 });
         });
 }
@@ -932,12 +933,21 @@ fn render_gfm_table(
                 .spacing([16.0, 8.0])
                 .show(ui, |ui| {
                     for h in headers {
-                        ui.label(RichText::new(h).strong().size(base_sz * 0.94).color(accent));
+                        ui.label(
+                            RichText::new(normalize_display_text(h))
+                                .strong()
+                                .size(base_sz * 0.94)
+                                .color(accent),
+                        );
                     }
                     ui.end_row();
                     for row in rows {
                         for cell in row {
-                            ui.label(RichText::new(cell).size(base_sz * 0.92).color(fg));
+                            ui.label(
+                                RichText::new(normalize_display_text(cell))
+                                    .size(base_sz * 0.92)
+                                    .color(fg),
+                            );
                         }
                         ui.end_row();
                     }
@@ -983,7 +993,7 @@ pub fn render_mermaid_card(ui: &mut Ui, diagram: &MermaidDiagram, theme: &NppThe
                             theme.text_muted.to_color32(),
                             format!("Mermaid diagram preview ({}) — raw source:", header),
                         );
-                        ui.monospace(raw);
+                        ui.monospace(normalize_display_text(raw));
                     }
                 });
         });
@@ -1177,7 +1187,7 @@ fn paint_flowchart(ui: &mut Ui, fc: &FlowchartDiagram, theme: &NppTheme, zoom: f
             p.text(
                 pos2(outer.left() + 10.0 * z, outer.top() + 6.0 * z),
                 Align2::LEFT_TOP,
-                sg,
+                normalize_display_text(sg),
                 FontId::proportional(10.5 * z),
                 accent,
             );
@@ -1665,11 +1675,23 @@ fn paint_class_diagram(ui: &mut Ui, cls: &ClassDiagram, theme: &NppTheme, zoom: 
             accent.linear_multiply(0.22),
         );
         p.line_segment([pos2(r.left(), r.top() + hdr_h), pos2(r.right(), r.top() + hdr_h)], Stroke::new(1.0_f32, border));
-        p.text(pos2(r.center().x, r.top() + hdr_h * 0.5), Align2::CENTER_CENTER, &c.name, FontId::proportional(12.0 * z), fg);
+        p.text(
+            pos2(r.center().x, r.top() + hdr_h * 0.5),
+            Align2::CENTER_CENTER,
+            normalize_display_text(&c.name),
+            FontId::proportional(12.0 * z),
+            fg,
+        );
 
         let mut cy = r.top() + hdr_h + 6.0 * z;
         for a in &c.attributes {
-            p.text(pos2(r.left() + 8.0, cy), Align2::LEFT_TOP, a, FontId::monospace(10.5 * z), fg);
+            p.text(
+                pos2(r.left() + 8.0, cy),
+                Align2::LEFT_TOP,
+                normalize_display_text(a),
+                FontId::monospace(10.5 * z),
+                fg,
+            );
             cy += line_h;
         }
         if !c.attributes.is_empty() && !c.methods.is_empty() {
@@ -1677,7 +1699,13 @@ fn paint_class_diagram(ui: &mut Ui, cls: &ClassDiagram, theme: &NppTheme, zoom: 
             cy += 4.0 * z;
         }
         for m in &c.methods {
-            p.text(pos2(r.left() + 8.0, cy), Align2::LEFT_TOP, m, FontId::monospace(10.5 * z), theme.function.fg.to_color32());
+            p.text(
+                pos2(r.left() + 8.0, cy),
+                Align2::LEFT_TOP,
+                normalize_display_text(m),
+                FontId::monospace(10.5 * z),
+                theme.function.fg.to_color32(),
+            );
             cy += line_h;
         }
     }
@@ -1692,7 +1720,7 @@ fn paint_pie(ui: &mut Ui, pie: &PieDiagram, theme: &NppTheme, zoom: f32) {
     let z = zoom;
     let fg = theme.editor_fg.to_color32();
     if !pie.title.is_empty() {
-        ui.label(RichText::new(&pie.title).strong().size(13.5 * z).color(fg));
+        ui.label(RichText::new(normalize_display_text(&pie.title)).strong().size(13.5 * z).color(fg));
         ui.add_space(4.0);
     }
 
@@ -1751,7 +1779,7 @@ fn paint_pie(ui: &mut Ui, pie: &PieDiagram, theme: &NppTheme, zoom: f32) {
         p.text(
             pos2(lx + 18.0 * z, ly + 6.0 * z),
             Align2::LEFT_CENTER,
-            format!("{} ({:.1}%)", sl.label, frac * 100.0),
+            format!("{} ({:.1}%)", normalize_display_text(&sl.label), frac * 100.0),
             FontId::proportional(11.5 * z),
             fg,
         );
@@ -1764,12 +1792,12 @@ fn clean_label(s: &str) -> String {
     for br in ["<br/>", "<br />", "<br>", "<BR/>", "<BR>"] {
         out = out.replace(br, "\n");
     }
-    out
+    normalize_display_text(&out).into_owned()
 }
 
 /// Widest line of `s` (in points) when laid out with `font`.
 fn text_w(ui: &Ui, s: &str, font: FontId) -> f32 {
-    s.lines()
+    normalize_display_text(s).lines()
         .map(|l| {
             ui.fonts(|f| f.layout_no_wrap(l.to_string(), font.clone(), Color32::WHITE).size().x)
         })

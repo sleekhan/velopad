@@ -2,6 +2,8 @@ use crate::i18n::{tx, UiLang};
 use crate::storage::config::{save_settings, ProxyMode, ProxySettings};
 use crate::ui::app::VeloPadApp;
 use crate::ui::fonts::{configure_fonts, monospace_font_names, SYSTEM_FONT_LABEL};
+use crate::ui::normalize_display_text;
+use crate::ui::text_layout::layout_hangul_singleline;
 use egui::{Align, Align2, ComboBox, Grid, Id, Layout, ScrollArea, Slider, TextEdit};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -219,10 +221,14 @@ fn show_appearance(ui: &mut egui::Ui, app: &mut VeloPadApp, ctx: &egui::Context)
             ui.label(tr.dlg_select_theme);
             ComboBox::from_id_salt("preference_theme")
                 .width(210.0)
-                .selected_text(&selected_theme)
+                .selected_text(normalize_display_text(&selected_theme))
                 .show_ui(ui, |ui| {
                     for theme in &app.themes {
-                        ui.selectable_value(&mut selected_theme, theme.name.clone(), &theme.name);
+                        ui.selectable_value(
+                            &mut selected_theme,
+                            theme.name.clone(),
+                            normalize_display_text(&theme.name),
+                        );
                     }
                 });
             ui.end_row();
@@ -298,13 +304,18 @@ fn show_proxy(ui: &mut egui::Ui, proxy: &mut ProxySettings, lang: UiLang) {
                 ui.label(t("Proxy URL:"));
                 ui.add(
                     TextEdit::singleline(&mut proxy.url)
+                        .layouter(&mut layout_hangul_singleline)
                         .desired_width(220.0)
                         .hint_text("http://proxy.company.com:8080"),
                 );
                 ui.end_row();
 
                 ui.label(t("Username (Optional):"));
-                ui.add(TextEdit::singleline(&mut proxy.username).desired_width(220.0));
+                ui.add(
+                    TextEdit::singleline(&mut proxy.username)
+                        .layouter(&mut layout_hangul_singleline)
+                        .desired_width(220.0),
+                );
                 ui.end_row();
 
                 ui.label(t("Password (Optional):"));
@@ -318,6 +329,7 @@ fn show_proxy(ui: &mut egui::Ui, proxy: &mut ProxySettings, lang: UiLang) {
                 ui.label(t("No Proxy (Optional):"));
                 ui.add(
                     TextEdit::singleline(&mut proxy.no_proxy)
+                        .layouter(&mut layout_hangul_singleline)
                         .desired_width(220.0)
                         .hint_text("localhost,127.0.0.1"),
                 );
